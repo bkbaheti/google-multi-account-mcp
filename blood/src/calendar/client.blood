@@ -1,0 +1,305 @@
+/// The Calendar REST calls each tool makes, for one access token.
+namespace mcpg.calendar
+
+priv const BASE: str = "https://www.googleapis.com/calendar/v3"
+
+priv fn events_url(calendar_id: str) -> str { "$BASE/calendars/${mcpg.api.segment(calendar_id)}/events" }
+
+priv fn event_url(calendar_id: str, event_id: str) -> str { "${events_url(calendar_id)}/${mcpg.api.segment(event_id)}" }
+
+/// What `calendar_list_calendars` may pass on.
+pub struct ListCalendarsOptions {
+    pub max_results: Option<f64> = .None
+    pub page_token: Option<str> = .None
+    pub show_hidden: Option<bool> = .None
+    pub show_deleted: Option<bool> = .None
+}
+
+/// Lists calendars. Google caps a page at 250, so `max_results` is rounded and held to 1..250.
+pub fn list_calendars(token: str, options: ListCalendarsOptions) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let query: Vec<(str, str)> = []
+    if options.max_results is .Some(n) {
+        let rounded = std.f64.floor(n + 0.5)
+        let held = if rounded < 1.0 { 1.0 } else if rounded > 250.0 { 250.0 } else { rounded }
+        query.push(("maxResults", mcpg.text.number(held)))
+    }
+    if options.page_token is .Some(page) { query.push(("pageToken", page.clone())) }
+    if options.show_hidden is .Some(show) { query.push(("showHidden", mcpg.text.bool_word(show))) }
+    if options.show_deleted is .Some(show) { query.push(("showDeleted", mcpg.text.bool_word(show))) }
+    let response = mcpg.api.get(token, "$BASE/users/me/calendarList", query)?
+
+    let calendars: Vec<std.json.Value> = []
+    for c in mcpg.j.get_items(response, "items") { calendars.push(convert_calendar_info(c)) }
+    let out = std.json.object()
+    out.push("calendars", mcpg.j.arr(calendars))
+    let next = mcpg.j.text(response, "nextPageToken")
+    if next != "" { out.push("nextPageToken", mcpg.j.s(next)) }
+    out.finish()
+}
+
+/// What the two event listing tools may pass on.
+pub struct ListEventsOptions {
+    pub calendar_id: Option<str> = .None
+    pub query: Option<str> = .None
+    pub time_min: Option<str> = .None
+    pub time_max: Option<str> = .None
+    pub max_results: Option<f64> = .None
+    pub page_token: Option<str> = .None
+}
+
+/// Lists events, expanded to single instances and ordered by start time, 20 by default.
+/// With `query` set this is a text search.
+pub fn list_events(token: str, options: ListEventsOptions) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let query: Vec<(str, str)> = []
+    if options.query is .Some(text) { query.push(("q", text.clone())) }
+    query.push(("singleEvents", "true"))
+    query.push(("orderBy", "startTime"))
+    query.push(("maxResults", mcpg.text.number(options.max_results ?? 20.0)))
+    let time_min = options.time_min.clone() ?? ""
+    if time_min != "" { query.push(("timeMin", time_min)) }
+    let time_max = options.time_max.clone() ?? ""
+    if time_max != "" { query.push(("timeMax", time_max)) }
+    let page = options.page_token.clone() ?? ""
+    if page != "" { query.push(("pageToken", page.clone())) }
+    let response = mcpg.api.get(token, events_url(options.calendar_id ?? "primary"), query)?
+
+    let events: Vec<std.json.Value> = []
+    for e in mcpg.j.get_items(response, "items") { events.push(convert_event(e)) }
+    let out = std.json.object()
+    out.push("events", mcpg.j.arr(events))
+    let next = mcpg.j.text(response, "nextPageToken")
+    if next != "" { out.push("nextPageToken", mcpg.j.s(next)) }
+    out.finish()
+}
+
+priv fn get_raw_event(token: str, event_id: str, calendar_id: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    mcpg.api.get(token, event_url(calendar_id, event_id), [])?
+}
+
+pub fn get_event(token: str, event_id: str, calendar_id: Option<str>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    convert_event(get_raw_event(token, event_id, calendar_id ?? "primary")?)
+}
+
+/// Free/busy blocks for `calendar_ids`, or for the primary calendar when none are given.
+pub fn free_busy(token: str, time_min: str, time_max: str, calendar_ids: Option<Vec<str>>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let items: Vec<std.json.Value> = []
+    for id in calendar_ids ?? ["primary"] { items.push(mcpg.j.obj([("id", mcpg.j.s(id))])) }
+    let body = mcpg.j.obj([("timeMin", mcpg.j.s(time_min)), ("timeMax", mcpg.j.s(time_max)), ("items", mcpg.j.arr(items))])
+    convert_free_busy(mcpg.api.with_json(http.Method.Post, token, "$BASE/freeBusy", [], body)?)
+}
+
+/// The colour palettes. Google's `colors.get` accepts `calendar.readonly` but not
+/// `calendar.events`, so this needs `calendar:read`.
+pub fn list_colors(token: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    convert_colors(mcpg.api.get(token, "$BASE/colors", [])?)
+}
+
+/// A start or end as the tools build it. Empty fields are left out of the request.
+pub struct DateTimeInput {
+    pub date: str = ""
+    pub date_time: str = ""
+    pub time_zone: str = ""
+}
+
+/// A start or end from a tool argument: a value without `T` is an all-day date, and a timed
+/// value takes the time zone when one was given.
+pub fn date_time_input(value: str, time_zone: str) -> DateTimeInput {
+    if !value.contains("T") { return DateTimeInput { date: value.clone() } }
+    DateTimeInput { date_time: value.clone(), time_zone: time_zone.clone() }
+}
+
+priv fn build_date_time(dt: DateTimeInput) -> std.json.Value {
+    let out = std.json.object()
+    if dt.date_time != "" { out.push("dateTime", mcpg.j.s(dt.date_time)) }
+    if dt.date != "" { out.push("date", mcpg.j.s(dt.date)) }
+    if dt.time_zone != "" { out.push("timeZone", mcpg.j.s(dt.time_zone)) }
+    out.finish()
+}
+
+/// A start or end for a patch. Patch merges nested objects, so sending only `dateTime` to an
+/// event that has `date` leaves both set, which Google rejects: the other variant is nulled.
+/// The time zone is nulled only when converting to all-day.
+priv fn build_date_time_for_patch(dt: DateTimeInput) -> std.json.Value {
+    if dt.date != "" {
+        return mcpg.j.obj([
+            ("date", mcpg.j.s(dt.date)),
+            ("dateTime", mcpg.j.null()),
+            ("timeZone", mcpg.j.null()),
+        ])
+    }
+    let out = std.json.object()
+    out.push("dateTime", if dt.date_time != "" { mcpg.j.s(dt.date_time) } else { mcpg.j.null() })
+    out.push("date", mcpg.j.null())
+    if dt.time_zone != "" { out.push("timeZone", mcpg.j.s(dt.time_zone)) }
+    out.finish()
+}
+
+priv fn attendee_list(emails: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for email in emails { out.push(mcpg.j.obj([("email", mcpg.j.s(email))])) }
+    mcpg.j.arr(out)
+}
+
+/// Google creates conferences asynchronously, so a write that asked for a new Meet can come
+/// back `pending` with no entry points. The event is read again once. A failed re-read
+/// returns what the write returned: the write succeeded, and reporting it as failed would
+/// invite a retry that makes a second event and a second round of invitations.
+priv fn settle_conference(token: str, event: std.json.Value, calendar_id: str, conferencing: Option<Conferencing>) -> std.json.Value needs { http.Client } {
+    if conferencing != .Some(Conferencing.GoogleMeet) { return event.clone() }
+    let conference = mcpg.j.get(event, "conferenceData") ?? mcpg.j.null()
+    if create_request_status(conference) != .Some("pending") { return event.clone() }
+    let id = mcpg.j.text(event, "id")
+    if id == "" { return event.clone() }
+    let refreshed: Option<std.json.Value> = try get_raw_event(token, id, calendar_id)
+    refreshed ?? event.clone()
+}
+
+/// A new event as `calendar_create_event` describes it.
+pub struct EventInput {
+    pub summary: str
+    pub start: DateTimeInput
+    pub end: DateTimeInput
+    pub description: Option<str> = .None
+    pub location: Option<str> = .None
+    pub attendees: Option<Vec<str>> = .None
+    pub recurrence: Option<Vec<str>> = .None
+    pub conferencing: Option<Conferencing> = .None
+    pub color_id: Option<str> = .None
+}
+
+/// Creates an event. Guests are notified only when there are any, and
+/// `conferenceDataVersion` is sent only when conferencing was asked for.
+pub fn create_event(token: str, input: EventInput, calendar_id: Option<str>) -> std.json.Value needs { std.sys.Random, http.Client } fails { mcpg.Failure } {
+    let cal = calendar_id ?? "primary"
+    let body = std.json.object()
+    body.push("summary", mcpg.j.s(input.summary))
+    body.push("start", build_date_time(input.start))
+    body.push("end", build_date_time(input.end))
+    let description = input.description ?? ""
+    if description != "" { body.push("description", mcpg.j.s(description)) }
+    let location = input.location ?? ""
+    if location != "" { body.push("location", mcpg.j.s(location)) }
+    let has_attendees = false
+    if input.attendees is .Some(emails) {
+        body.push("attendees", attendee_list(emails))
+        has_attendees = emails.len() > 0
+    }
+    if input.recurrence is .Some(rules) { body.push("recurrence", mcpg.j.strs(rules)) }
+    if input.color_id is .Some(color) { body.push("colorId", mcpg.j.s(color)) }
+    if input.conferencing is .Some(request) { body.push("conferenceData", build_conference_data(request)?) }
+
+    let query: Vec<(str, str)> = [("sendUpdates", if has_attendees { "all" } else { "none" })]
+    if input.conferencing is .Some(_) { query.push(("conferenceDataVersion", "1")) }
+    let created = mcpg.api.with_json(http.Method.Post, token, events_url(cal), query, body.finish())?
+    convert_event(settle_conference(token, created, cal, input.conferencing))
+}
+
+/// What a colour change asks for.
+@derive(Eq, Show)
+pub enum ColorChange {
+    /// Leave the colour alone.
+    Keep
+    /// Set this event colour id.
+    Set { id: str }
+    /// Clear the colour so the event falls back to its calendar's. Google needs `null` for
+    /// this; an empty string is rejected.
+    Reset
+}
+
+/// The fields `calendar_update_event` may change. `None` leaves a field alone.
+pub struct EventUpdate {
+    pub summary: Option<str> = .None
+    pub description: Option<str> = .None
+    pub location: Option<str> = .None
+    pub start: Option<DateTimeInput> = .None
+    pub end: Option<DateTimeInput> = .None
+    pub attendees: Option<Vec<str>> = .None
+    pub conferencing: Option<Conferencing> = .None
+    pub color: ColorChange = ColorChange.Keep
+}
+
+/// Whether a patch body changes nothing but the event's colour. Read off the built body, so
+/// a field added to it later cannot slip into the path that notifies nobody.
+pub fn is_color_only_patch(body: std.json.Value) -> bool {
+    let keys = mcpg.j.keys(body)
+    if keys.len() == 0 { return false }
+    for key in keys {
+        if key != "colorId" { return false }
+    }
+    true
+}
+
+/// The patch body for an update.
+pub fn patch_body(updates: EventUpdate) -> std.json.Value needs { std.sys.Random } fails { mcpg.Failure } {
+    let body = std.json.object()
+    if updates.summary is .Some(summary) { body.push("summary", mcpg.j.s(summary)) }
+    if updates.description is .Some(description) { body.push("description", mcpg.j.s(description)) }
+    if updates.location is .Some(location) { body.push("location", mcpg.j.s(location)) }
+    if updates.start is .Some(start) { body.push("start", build_date_time_for_patch(start)) }
+    if updates.end is .Some(end) { body.push("end", build_date_time_for_patch(end)) }
+    if updates.attendees is .Some(emails) { body.push("attendees", attendee_list(emails)) }
+    match updates.color {
+        .Keep => (),
+        .Set(id) => body.push("colorId", mcpg.j.s(id)),
+        .Reset => body.push("colorId", mcpg.j.null()),
+    }
+    if updates.conferencing is .Some(request) { body.push("conferenceData", build_conference_data(request)?) }
+    body.finish()
+}
+
+/// Patches an event. `events.patch` rather than `events.update`, so a field this server does
+/// not model is never rewritten. Guests are notified of every change except a colour-only
+/// one: an event's colour is the organiser's own view and a guest cannot see it.
+pub fn update_event(token: str, event_id: str, updates: EventUpdate, calendar_id: Option<str>) -> std.json.Value needs { std.sys.Random, http.Client } fails { mcpg.Failure } {
+    let cal = calendar_id ?? "primary"
+    let body = patch_body(updates)?
+    let query: Vec<(str, str)> = [("sendUpdates", if is_color_only_patch(body) { "none" } else { "all" })]
+    if updates.conferencing is .Some(_) { query.push(("conferenceDataVersion", "1")) }
+    let patched = mcpg.api.with_json(http.Method.Patch, token, event_url(cal, event_id), query, body)?
+    convert_event(settle_conference(token, patched, cal, updates.conferencing))
+}
+
+/// Deletes an event and notifies its guests.
+pub fn delete_event(token: str, event_id: str, calendar_id: Option<str>) needs { http.Client } fails { mcpg.Failure } {
+    let _ = mcpg.api.send(mcpg.api.Request {
+        method: http.Method.Delete,
+        url: event_url(calendar_id ?? "primary", event_id),
+        query: [("sendUpdates", "all")],
+        token: token.clone(),
+    })?
+}
+
+/// `attendee` with its `responseStatus` set, keeping every other field Google sent.
+priv fn with_response(attendee: std.json.Value, response: str) -> std.json.Value {
+    let out = std.json.object()
+    let replaced = false
+    for key in mcpg.j.keys(attendee) {
+        if key == "responseStatus" {
+            if !replaced { out.push(key, mcpg.j.s(response)) }
+            replaced = true
+        } else {
+            out.push(key, mcpg.j.get(attendee, key) ?? mcpg.j.null())
+        }
+    }
+    if !replaced { out.push("responseStatus", mcpg.j.s(response)) }
+    out.finish()
+}
+
+/// Answers an invitation: reads the event, sets the response on the attendee marked `self`,
+/// and patches the attendee list back.
+pub fn rsvp(token: str, event_id: str, response: str, calendar_id: Option<str>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let cal = calendar_id ?? "primary"
+    let existing = get_raw_event(token, event_id, cal)?
+    let attendees: Vec<std.json.Value> = []
+    for a in mcpg.j.get_items(existing, "attendees") {
+        if mcpg.j.flag(a, "self") { attendees.push(with_response(a, response)) } else { attendees.push(a.clone()) }
+    }
+    let body = mcpg.j.obj([("attendees", mcpg.j.arr(attendees))])
+    convert_event(mcpg.api.with_json(http.Method.Patch, token, event_url(cal, event_id), [("sendUpdates", "all")], body)?)
+}
+
+/// Moves an event to another calendar.
+pub fn move_event(token: str, event_id: str, destination: str, source_calendar_id: Option<str>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let url = "${event_url(source_calendar_id ?? "primary", event_id)}/move"
+    convert_event(mcpg.api.json(mcpg.api.Request { method: http.Method.Post, url, query: [("destination", destination.clone())], token: token.clone() })?)
+}

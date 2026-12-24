@@ -1,0 +1,71 @@
+namespace mcpg.j
+
+test "pretty prints like JSON.stringify with two spaces" {
+    let o = std.json.object()
+    o.push("name", s("mcp-google"))
+    o.push("n", i(-3))
+    o.push("empty", arr([]))
+    o.push("tags", strs(["a", "b"]))
+    o.push("none", null())
+    o.push("obj", std.json.object().finish())
+    let v = o.finish()
+    assert pretty(v) == "{\n  \"name\": \"mcp-google\",\n  \"n\": -3,\n  \"empty\": [],\n  \"tags\": [\n    \"a\",\n    \"b\"\n  ],\n  \"none\": null,\n  \"obj\": {}\n}"
+    assert get_str(v, "name") == .Some("mcp-google")
+    assert get_str(v, "n") == .None
+}
+
+test "reads typed fields and lists keys" {
+    let v = std.json.Value.parse(r#"{"a":"x","n":2.5,"ok":true,"xs":["p",1,"q"],"k":7}"#)?
+    assert get_bool(v, "ok") == .Some(true)
+    assert get_f64(v, "n") == .Some(2.5)
+    assert get_i64(v, "k") == .Some(7)
+    assert get_strs(v, "xs") == .Some(["p", "q"])
+    assert keys(v) == ["a", "n", "ok", "xs", "k"]
+    assert has(v, "a") && !has(v, "zz")
+    assert compact(obj([("a", i(1)), ("b", strs(["x"]))])) == r#"{"a":1,"b":["x"]}"#
+    assert items(get(v, "xs") ?? null()).len() == 3
+}
+
+test "text, texts and flag read a field or give the empty answer" {
+    let v = parse_or_null(r#"{"name":"Q3 roadmap","tags":["plan","2026"],"starred":true,"hidden":false,"n":3}"#)
+    assert text(v, "name") == "Q3 roadmap" && text(v, "n") == "" && text(v, "none") == ""
+    assert texts(v, "tags") == ["plan", "2026"] && texts(v, "name").len() == 0
+    assert flag(v, "starred") && !flag(v, "hidden") && !flag(v, "none") && !flag(v, "name")
+}
+
+test "filled, present and truthy follow JavaScript's tests" {
+    let v = parse_or_null(r#"{"a":"x","empty":"","nil":null,"no":false,"zero":0,"one":1,"obj":{},"list":[1,2]}"#)
+    assert filled(v, "a") == .Some("x") && filled(v, "empty") == .None && filled(v, "one") == .None
+    assert present(v, "empty") == .Some(s("")) && present(v, "nil") == .None && present(v, "none") == .None
+    assert truthy(v, "a") is .Some(_) && truthy(v, "one") is .Some(_) && truthy(v, "obj") is .Some(_)
+    assert truthy(v, "empty") == .None && truthy(v, "nil") == .None && truthy(v, "no") == .None && truthy(v, "zero") == .None
+    assert get_object(v, "obj") is .Some(_) && get_object(v, "list") == .None && get_object(v, "none") == .None
+    assert get_items(v, "list").len() == 2 && get_items(v, "a").len() == 0 && get_items(v, "none").len() == 0
+}
+
+test "pick and the copy helpers keep only what qualifies, in order" {
+    let v = parse_or_null(r#"{"from":"asha@example.org","size":0,"note":"","nil":null,"query":"is:unread"}"#)
+    assert compact(pick(v, ["query", "from", "missing", "nil"])) == r#"{"query":"is:unread","from":"asha@example.org","nil":null}"#
+    let o = std.json.object()
+    copy_field(mut o, "sender", v, "from")
+    copy_field(mut o, "nothing", v, "nil")
+    copy_field(mut o, "gone", v, "missing")
+    copy_filled(mut o, v, "query")
+    copy_filled(mut o, v, "note")
+    copy_filled_as(mut o, "q", v, "query")
+    copy_present(mut o, v, "note")
+    copy_present(mut o, v, "nil")
+    copy_truthy(mut o, v, "size")
+    copy_truthy(mut o, v, "from")
+    assert compact(o.finish()) == r#"{"sender":"asha@example.org","nothing":null,"query":"is:unread","q":"is:unread","note":"","from":"asha@example.org"}"#
+}
+
+test "object keys list as JavaScript lists them: whole numbers first, ascending" {
+    assert js_keys(parse_or_null(r#"{"10":1,"primary":2,"2":3,"1":4,"team@x.example":5,"01":6}"#)) == ["1", "2", "10", "primary", "team@x.example", "01"]
+    assert js_keys(null()).len() == 0
+}
+
+test "text that is not JSON parses as null" {
+    assert parse_or_null("{nope").is_null()
+    assert compact(parse_or_null("[1]")) == "[1]"
+}

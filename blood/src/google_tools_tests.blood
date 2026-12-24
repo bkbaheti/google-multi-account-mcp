@@ -1,0 +1,204 @@
+namespace mcpg.google
+
+priv fn tool(mut state: mcpg.State, name: str, args: str) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Process, mcpg.Tokens, http.Client } {
+    let parsed = mcpg.j.parse_or_null(args)
+    call(mut state, name, parsed) ?? mcpg.Reply { text: "not an account tool", is_error: true }
+}
+
+priv fn seed() needs { std.sys.Env, std.sys.Fs, mcpg.Tokens, std.sys.Env.TestControl } fails { mcpg.Failure } {
+    mcpg.testkit.use_memory_config()
+    std.sys.Env.Test.set("MCP_GOOGLE_NO_BROWSER", "1")
+    mcpg.testkit.add_account("acct-priya", "priya.nair@example.org", .Some("work"), ["mail:modify", "drive:appfiles"])?
+    mcpg.testkit.add_account("acct-tomas", "tomas.berg@example.org", .None, ["calendar:read"])?
+}
+
+test "names that are not account tools are not handled" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        let state = mcpg.State.new()
+        assert call(mut state, "gmail_search_messages", mcpg.j.obj([])) == .None
+    }
+}
+
+test "the version reports the build and falls back to the start time for the date" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        let state = mcpg.State.new()
+        let reply = tool(mut state, "google_version", "{}")
+        assert mcpg.testkit.field(reply, "name") == "mcp-google"
+        assert mcpg.testkit.field(reply, "version") == mcpg.build.VERSION
+        assert mcpg.testkit.field(reply, "buildDate") == "1970-01-01T00:00:00.000Z" || mcpg.testkit.field(reply, "buildDate") == mcpg.build.BUILD_DATE
+    }
+}
+
+test "the account list shows capabilities by service and leaves out unset fields" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed()?
+        let state = mcpg.State.new()
+        let reply = tool(mut state, "google_list_accounts", "{}")
+        let list = std.json.Value.parse(reply.text)?
+        assert list.len() == 2
+        let first = list.at(0)?
+        assert mcpg.j.keys(first) == ["id", "email", "alias", "labels", "capabilities", "scopes", "addedAt"]
+        assert mcpg.j.compact(first.get("capabilities")?) == r#"{"mail":["read","compose","modify"],"drive":["appfiles"]}"#
+        assert mcpg.j.keys(list.at(1)?) == ["id", "email", "labels", "capabilities", "scopes", "addedAt"]
+    }
+}
+
+test "adding with nothing chosen offers presets and capabilities, none preselected" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed()?
+        let state = mcpg.State.new()
+        let reply = tool(mut state, "google_add_account", r#"{"capabilities":[],"presets":[]}"#)
+        let shown = std.json.Value.parse(reply.text)?
+        assert mcpg.j.flag(shown, "needsScopeSelection")
+        assert shown.get("presets")?.len() == 3 && shown.get("options")?.len() == 8
+        assert state.flow.sessions.len() == 0
+    }
+}
+
+test "an unknown capability, an unknown preset and a removed argument are each refused by name" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed()?
+        let state = mcpg.State.new()
+        assert mcpg.testkit.field(tool(mut state, "google_add_account", r#"{"capabilities":["mail:read","drive:write"]}"#), "message") == "Unknown capability: drive:write. Valid values are: mail:read, mail:compose, mail:modify, mail:settings, drive:read, drive:appfiles, calendar:read, calendar:write."
+        assert mcpg.testkit.field(tool(mut state, "google_add_account", r#"{"presets":["full-access"]}"#), "message") == "Unknown preset: full-access. Valid presets are: read-only, inbox-assistant, scheduler."
+        assert mcpg.testkit.field(tool(mut state, "google_add_account", r#"{"scopeTier":"drive_full"}"#), "message") == "scopeTier was removed in 0.5.0. Use capabilities instead. \"drive_full\" -> capabilities: [\"drive:appfiles\"]."
+        assert mcpg.testkit.field(tool(mut state, "google_reauth_account", r#"{"accountId":"work","scopeTiers":["all"]}"#), "message").starts_with("scopeTiers was removed in 0.5.0.")
+        assert state.flow.sessions.len() == 0
+    }
+}
+
+test "starting an add binds a loopback listener and asks for the preset's scopes plus email" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        {
+            seed()?
+            let state = mcpg.State.new()
+            let reply = tool(mut state, "google_add_account", r#"{"presets":["scheduler"],"capabilities":["mail:read"]}"#)
+            assert !reply.is_error
+            assert reply.text.starts_with("Authorization required. Opening your browser...\nIf it didn't open, use this URL:\n\nhttps://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=")
+            assert reply.text.ends_with("\n\nAfter authorizing, call google_check_pending_auth with the sessionId above.\nThis session expires in 5 minutes.")
+            assert state.flow.sessions.len() == 1
+            let session = state.flow.sessions[0].clone()
+            assert mcpg.caps.capabilities_of(session.scopes) == ["mail:read", "calendar:read", "calendar:write"]
+            assert session.scopes[0] == mcpg.caps.USERINFO_EMAIL_SCOPE
+            assert session.redirect_uri.starts_with("http://127.0.0.1:") && session.redirect_uri.ends_with("/callback")
+            assert reply.text.contains("Session ID: ${session.id}\n")
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("[mcp-google] Auth URL: https://accounts.google.com/")
+            let pending = tool(mut state, "google_check_pending_auth", "{\"sessionId\":\"${session.id}\"}")
+            assert mcpg.testkit.field(pending, "status") == "pending"
+            for fd in mcpg.oauth.listeners(state.flow) { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+        }
+    }
+}
+
+test "a finished authorization is saved as an account the first time it is checked" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed()?
+        let state = mcpg.State.new()
+        let finished = mcpg.oauth.Session.with("sess-done", "s", [], "", "")
+        finished.status = mcpg.oauth.Status.Completed
+        finished.outcome = .Some(mcpg.oauth.Outcome { account_id: "acct-meera", email: "meera.iyer@example.org", scopes: mcpg.caps.scopes_for(["drive:read"]) })
+        state.flow.sessions.push(finished)
+        let refused = mcpg.oauth.Session.with("sess-bad", "s", [], "", "")
+        refused.status = mcpg.oauth.Status.Failed
+        refused.error = "Authorization failed: access_denied"
+        state.flow.sessions.push(refused)
+        let done = tool(mut state, "google_check_pending_auth", r#"{"sessionId":"sess-done"}"#)
+        assert mcpg.testkit.field(done, "status") == "completed"
+        assert mcpg.testkit.field(done, "message") == "Successfully connected account meera.iyer@example.org"
+        assert mcpg.accounts.list()?.len() == 3
+        let failed = tool(mut state, "google_check_pending_auth", r#"{"sessionId":"sess-bad"}"#)
+        assert failed.is_error && mcpg.testkit.code_of(failed) == "AUTH_FAILED" && mcpg.testkit.field(failed, "message") == "Authorization failed: access_denied"
+        assert mcpg.testkit.code_of(tool(mut state, "google_check_pending_auth", r#"{"sessionId":"nope"}"#)) == "SESSION_NOT_FOUND"
+    }
+}
+
+test "a pending session fails once five minutes have passed" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed()?
+        let state = mcpg.State.new()
+        let slow = mcpg.oauth.Session.with("sess-slow", "s", [], "", "")
+        slow.created_at = mcpg.auth.now_ms()
+        state.flow.sessions.push(slow)
+        std.sys.Clock.Test.advance(std.time.millis(300_000))
+        assert mcpg.testkit.field(tool(mut state, "google_check_pending_auth", r#"{"sessionId":"sess-slow"}"#), "status") == "pending"
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        let late = tool(mut state, "google_check_pending_auth", r#"{"sessionId":"sess-slow"}"#)
+        assert mcpg.testkit.code_of(late) == "AUTH_FAILED" && mcpg.testkit.field(late, "message") == "Authorization timed out after 5 minutes"
+    }
+}
+
+test "a narrowing or widening reauth needs one confirmation that names both" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed()?
+        let state = mcpg.State.new()
+        let reply = tool(mut state, "google_reauth_account", r#"{"accountId":"work","capabilities":["mail:read","drive:read"]}"#)
+        assert reply.is_error && mcpg.testkit.code_of(reply) == "CONFIRMATION_REQUIRED"
+        assert mcpg.testkit.field(reply, "message") == "Confirmation required. Set confirm: true to re-authorize priya.nair@example.org with capabilities=[\"mail:read\",\"drive:read\"]."
+        let details = std.json.Value.parse(reply.text)?.get("details")?
+        assert mcpg.j.get_str(details, "hint") == .Some("This would remove capabilities the account currently holds: mail:compose, mail:modify, drive:appfiles. This would grant drive:read: See and download every file in this Drive, read-only. Includes files other people shared with you, and every Shared Drive you belong to. Set confirm: true to proceed anyway.")
+        assert state.flow.sessions.len() == 0
+        assert mcpg.testkit.code_of(tool(mut state, "google_reauth_account", r#"{"accountId":"work","capabilities":["mail:reed"]}"#)) == "VALIDATION_ERROR"
+        assert mcpg.testkit.code_of(tool(mut state, "google_reauth_account", r#"{"accountId":"ghost"}"#)) == "ACCOUNT_NOT_FOUND"
+    }
+}
+
+test "a reauth with no capabilities reuses the account's scopes and hints its email" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        {
+            seed()?
+            let state = mcpg.State.new()
+            let reply = tool(mut state, "google_reauth_account", r#"{"accountId":"priya.nair@example.org","capabilities":[]}"#)
+            assert reply.text.starts_with("Re-authorization required for priya.nair@example.org. Opening your browser...")
+            assert reply.text.contains("\nSign in with the SAME Google account; the reauth will fail otherwise.\n")
+            assert reply.text.contains("&login_hint=priya.nair%40example.org")
+            let session = state.flow.sessions[0].clone()
+            assert session.existing_account_id == .Some("acct-priya")
+            assert mcpg.caps.capabilities_of(session.scopes) == ["mail:read", "mail:compose", "mail:modify", "drive:appfiles"]
+            for fd in mcpg.oauth.listeners(state.flow) { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+        }
+    }
+}
+
+test "alias, description and labels are set, cleared and checked" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed()?
+        let state = mcpg.State.new()
+        let taken = tool(mut state, "google_set_account_alias", r#"{"accountId":"acct-tomas","alias":"WORK"}"#)
+        assert mcpg.testkit.code_of(taken) == "ALIAS_DUPLICATE" && mcpg.testkit.field(taken, "message") == "Alias \"WORK\" is already assigned to account acct-priya. Each alias must be unique."
+        let set = tool(mut state, "google_set_account_alias", r#"{"accountId":"acct-tomas","alias":"  family "}"#)
+        assert mcpg.testkit.field(set, "message") == "Alias \"family\" set for account tomas.berg@example.org" && mcpg.testkit.field(set, "alias") == "family"
+        let cleared = tool(mut state, "google_set_account_alias", r#"{"accountId":"family","alias":" "}"#)
+        assert cleared.text == "{\n  \"success\": true,\n  \"message\": \"Alias removed from account tomas.berg@example.org\",\n  \"accountId\": \"acct-tomas\",\n  \"alias\": null\n}"
+        let described = tool(mut state, "google_set_account_description", r#"{"accountId":"work","description":"Work - platform team"}"#)
+        assert mcpg.testkit.field(described, "message") == "Description set for account priya.nair@example.org"
+        assert mcpg.testkit.field(tool(mut state, "google_set_account_description", r#"{"accountId":"work","description":""}"#), "message") == "Description removed from account priya.nair@example.org"
+        let labelled = tool(mut state, "google_set_account_labels", r#"{"accountId":"work","labels":["work","oncall"]}"#)
+        assert labelled.text == "{\n  \"success\": true,\n  \"message\": \"Labels updated\",\n  \"labels\": [\n    \"work\",\n    \"oncall\"\n  ]\n}"
+        assert mcpg.testkit.code_of(tool(mut state, "google_set_account_labels", r#"{"accountId":"ghost","labels":[]}"#)) == "ACCOUNT_NOT_FOUND"
+    }
+}
+
+test "removing an account revokes its token and drops it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed()?
+        http.ClientStubCtrl.on_post("/revoke", 200, "{}")
+        let state = mcpg.State.new()
+        let reply = tool(mut state, "google_remove_account", r#"{"accountId":"work"}"#)
+        assert reply.text == "{\n  \"success\": true,\n  \"message\": \"Account removed\"\n}"
+        assert mcpg.Tokens.load("acct-priya")? == .None
+        assert mcpg.accounts.list()?.len() == 1
+        assert http.ClientStubCtrl.requests()[0].url == "https://oauth2.googleapis.com/revoke?token=token-acct-priya"
+        assert mcpg.testkit.code_of(tool(mut state, "google_remove_account", r#"{"accountId":"work"}"#)) == "ACCOUNT_NOT_FOUND"
+    }
+}
+
+test "a broken config file is reported as its plain message" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Net.Live, std.sys.Stdio.Capture, std.sys.Process.Test, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        mcpg.testkit.use_memory_config()
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/config.json", "{broken")?
+        let state = mcpg.State.new()
+        let reply = tool(mut state, "google_list_accounts", "{}")
+        assert reply == mcpg.Reply { text: "Invalid JSON in config file: /cfg/config.json", is_error: true }
+    }
+}

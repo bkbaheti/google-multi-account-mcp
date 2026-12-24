@@ -1,0 +1,123 @@
+namespace mcpg.accounts
+
+priv fn seed() needs { std.sys.Env, std.sys.Fs } fails { mcpg.Failure } {
+    mcpg.config.save(mcpg.config.Config { accounts: [
+        mcpg.Account { id: "id-1", email: "asha@example.org", alias: .Some("Work"), scopes: mcpg.caps.scopes_for(["mail:read"]), added_at: "2026-01-02T03:04:05.006Z" },
+        mcpg.Account { id: "id-2", email: "ravi@example.org", scopes: mcpg.caps.scopes_for(["drive:read", "mail:modify"]), added_at: "2026-02-02T03:04:05.006Z", labels: ["personal"] },
+    ] })?
+}
+
+test "times print as toISOString does" {
+    assert mcpg.text.iso_ms(0) == "1970-01-01T00:00:00.000Z"
+    assert mcpg.text.iso_ms(1_798_114_396_726_000_000) == "2026-12-24T12:13:16.726Z"
+    assert mcpg.text.iso_ms(1_000_007_000_000) == "1970-01-01T00:16:40.007Z"
+}
+
+test "a missing config file is created empty and reads back" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/cfg/deep/config.json")
+        assert list()?.len() == 0
+        assert std.sys.Fs.read_text("/cfg/deep/config.json")? == "{\n  \"version\": 1,\n  \"accounts\": []\n}"
+    }
+}
+
+test "the default path sits under the home directory" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/asha")
+        assert mcpg.config.path() == "/home/asha/.config/mcp-google/config.json"
+    }
+}
+
+test "accounts resolve by id, then alias ignoring case, then email" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/c.json")
+        seed()?
+        assert (resolve("id-2")? ?? mcpg.Account { id: "", email: "" }).email == "ravi@example.org"
+        assert (resolve("WORK")? ?? mcpg.Account { id: "", email: "" }).id == "id-1"
+        assert (resolve("ravi@example.org")? ?? mcpg.Account { id: "", email: "" }).id == "id-2"
+        assert resolve("nobody")? == .None
+    }
+}
+
+test "an alias must be unique ignoring case and can be cleared" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/c.json")
+        seed()?
+        assert set_alias("id-2", .Some("work"))? == .TakenBy("id-1")
+        assert set_alias("id-9", .Some("x"))? == .NotFound
+        assert set_alias("id-1", .Some("WORK"))? == .Saved
+        assert set_alias("id-2", .Some("home"))? == .Saved
+        assert set_alias("id-1", .None)? == .Saved
+        assert (resolve("id-1")? ?? mcpg.Account { id: "", email: "" }).alias == .None
+        assert (resolve("home")? ?? mcpg.Account { id: "", email: "" }).id == "id-2"
+    }
+}
+
+test "labels, description and removal change only the named account" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/c.json")
+        seed()?
+        assert set_labels("id-1", ["a", "b"])?
+        assert !set_labels("id-9", ["a"])?
+        assert set_description("id-1", .Some("Work mail"))?
+        assert !set_description("id-9", .None)?
+        let one = resolve("id-1")? ?? mcpg.Account { id: "", email: "" }
+        assert one.labels == ["a", "b"] && one.description == .Some("Work mail")
+        assert (resolve("id-2")? ?? mcpg.Account { id: "", email: "" }).labels == ["personal"]
+        assert forget("id-1")?
+        assert !forget("id-1")?
+        assert list()?.len() == 1
+    }
+}
+
+test "a reauth keeps alias and addedAt and replaces scopes; a new account is added" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/c.json")
+        seed()?
+        let again = record_authorized("id-1", "asha@example.org", mcpg.caps.scopes_for(["calendar:read"]))?
+        assert again.alias == .Some("Work") && again.added_at == "2026-01-02T03:04:05.006Z"
+        assert mcpg.caps.capabilities_of(again.scopes) == ["calendar:read"]
+        assert again.last_used_at == .Some("1970-01-01T00:00:00.000Z")
+        let fresh = record_authorized("id-3", "meera@example.org", mcpg.caps.scopes_for(["mail:read"]))?
+        assert fresh.added_at == "1970-01-01T00:00:00.000Z" && fresh.labels.len() == 0
+        assert list()?.len() == 3
+    }
+}
+
+test "the capability view groups levels by service" {
+    assert mcpg.j.compact(capability_view(mcpg.caps.scopes_for(["mail:modify", "drive:read"]))) == r#"{"mail":["read","compose","modify"],"drive":["read"]}"#
+    assert mcpg.j.compact(capability_view([])) == "{}"
+}
+
+test "a gate lets an account through only when it holds an accepted capability" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/c.json")
+        seed()?
+        assert require("work", mcpg.caps.gate("mail:read"))?.id == "id-1"
+        let missing: Option<mcpg.Account> = try require("nobody", mcpg.caps.gate("mail:read"))
+        assert missing is .None
+        let refused = try { require("work", mcpg.caps.gate("drive:read"))?; "" } catch {
+            mcpg.ToolError { code, message, .. } => "$code|$message",
+            mcpg.Failure { .. } => "config",
+        }
+        assert refused == "CAPABILITY_INSUFFICIENT|Account \"work\" is missing capability: drive:read. Use google_reauth_account accountId=\"work\" capabilities=[\"mail:read\",\"drive:read\"] to add it without losing existing access.\n\nAlternatively, these already-connected account(s) already hold drive:read and could be used for this call directly, at no cost of a new consent screen: id-2."
+    }
+}
+
+test "broken JSON and a wrong version are reported" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/c.json")
+        std.sys.write_text("/c.json", "{nope")?
+        let broken = try { list()?; "" } catch { mcpg.Failure { message, .. } => message }
+        assert broken == "Invalid JSON in config file: /c.json"
+        std.sys.write_text("/c.json", r#"{"version":2,"accounts":[]}"#)?
+        let wrong = try { list()?; "" } catch { mcpg.Failure { message, .. } => message }
+        assert wrong == "Invalid config file: version must be 1"
+    }
+}
+
+test "the other accounts are all but the named one" {
+    let all: Vec<mcpg.Account> = [mcpg.Account { id: "id-1", email: "asha@example.org" }, mcpg.Account { id: "id-2", email: "ravi@example.org" }]
+    assert others_in(all, "id-1") == [mcpg.Account { id: "id-2", email: "ravi@example.org" }]
+    assert others_in(all, "id-9").len() == 2
+}

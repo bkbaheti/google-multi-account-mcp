@@ -1,0 +1,144 @@
+namespace mcpg.oauth
+
+priv fn session() -> Session {
+    Session { id: "sess-1", auth_url: "", scopes: mcpg.caps.scopes_for(["mail:read", "drive:read"]), state: "st4te", redirect_uri: "http://127.0.0.1:53124/callback", verifier: "verifier-1" }
+}
+
+priv fn head(target: str) -> str { "GET $target HTTP/1.1\r\nHost: 127.0.0.1:53124\r\nUser-Agent: Mozilla/5.0\r\n\r\n" }
+
+test "the verifier is 43 base64url characters and the challenge is its SHA-256" {
+    let random: Vec<u8> = []
+    for n in 0..32 { random.push(n.to_u8()) }
+    let verifier = code_verifier(random)
+    assert verifier == "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    assert verifier.len() == 43
+    assert code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "a UUID carries version 4 and the RFC variant" {
+    let zeros: Vec<u8> = Vec.filled(16, 0)
+    assert uuid_from(zeros) == "00000000-0000-4000-8000-000000000000"
+    let ones: Vec<u8> = Vec.filled(16, 255)
+    assert uuid_from(ones) == "ffffffff-ffff-4fff-bfff-ffffffffffff"
+}
+
+test "the authorization URL puts the PKCE pair before the scopes and hints the account on reauth" {
+    let url = auth_url("client-1.apps.googleusercontent.com", "http://127.0.0.1:53124/callback", "st4te", "chal", ["https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/gmail.readonly"], .Some("asha@example.org"))
+    assert url == "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=client-1.apps.googleusercontent.com&redirect_uri=http%3A%2F%2F127.0.0.1%3A53124%2Fcallback&state=st4te&code_challenge=chal&code_challenge_method=S256&access_type=offline&prompt=consent&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.readonly&login_hint=asha%40example.org"
+    assert !auth_url("c", "r", "s", "x", [], .None).contains("login_hint")
+}
+
+test "granted scopes come from the token response, and the request is only the fallback" {
+    let requested: Vec<str> = ["a", "b", "c"]
+    assert granted_scopes(std.json.Value.parse(r#"{"scope":"a  c"}"#)?, requested) == ["a", "c"]
+    assert granted_scopes(std.json.Value.parse(r#"{"access_token":"x"}"#)?, requested) == requested
+}
+
+test "the callback's path and parameters are read from the request line" {
+    assert parse_callback(head("/callback?code=4%2F0Ab&state=st4te")) == Callback { path: "/callback", code: .Some("4/0Ab"), state: .Some("st4te") }
+    assert parse_callback(head("/callback?error=access_denied&state=x")) == Callback { path: "/callback", state: .Some("x"), error: .Some("access_denied") }
+    assert parse_callback(head("/favicon.ico")) == Callback { path: "/favicon.ico" }
+    assert parse_callback("") == Callback { path: "" }
+}
+
+test "another path gets 404 and leaves the session pending" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        let s = session()
+        assert handle(mut s, head("/favicon.ico")).starts_with("HTTP/1.1 404 Not Found\r\n")
+        assert s.status == Status.Pending
+    }
+}
+
+test "a denied consent, a wrong state and a missing code each fail the session" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        let denied = session()
+        assert handle(mut denied, head("/callback?error=access_denied")).ends_with("\r\n\r\nAuthorization failed: access_denied")
+        assert denied.status == Status.Failed && denied.error == "Authorization failed: access_denied"
+
+        let forged = session()
+        assert handle(mut forged, head("/callback?code=abc&state=other")).ends_with("\r\n\r\nInvalid state parameter")
+        assert forged.error == "Invalid state parameter - possible CSRF attack"
+
+        let empty = session()
+        assert handle(mut empty, head("/callback?state=st4te")).ends_with("\r\n\r\nNo authorization code received")
+        assert empty.status == Status.Failed
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a valid callback redeems the code with the verifier and stores the granted scopes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        mcpg.testkit.use_memory_config()
+        std.sys.Env.Test.set("GOOGLE_CLIENT_ID", "cid")
+        std.sys.Env.Test.set("GOOGLE_CLIENT_SECRET", "csecret")
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"ya29.fresh","refresh_token":"1//refresh","expires_in":3599,"scope":"https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.readonly"}"#)
+        http.ClientStubCtrl.on_get("/oauth2/v2/userinfo", 200, r#"{"email":"asha@example.org","verified_email":true}"#)
+        let s = session()
+        let response = handle(mut s, head("/callback?code=4%2F0Ab&state=st4te"))
+        assert response.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n")
+        assert response.contains("<p>Account asha@example.org has been connected.</p>")
+        assert s.status == Status.Completed
+        let outcome = s.outcome ?? Outcome { account_id: "", email: "", scopes: [] }
+        assert outcome.email == "asha@example.org"
+        assert mcpg.caps.capabilities_of(outcome.scopes) == ["mail:read"]
+        assert outcome.account_id.len() == 36
+        let stored = mcpg.Tokens.load(outcome.account_id)? ?? mcpg.TokenData { access_token: "", refresh_token: "", expires_at: 0 }
+        assert stored.access_token == "ya29.fresh" && stored.refresh_token == "1//refresh" && stored.expires_at == 3_599_000
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[1].headers.get("authorization") == .Some("Bearer ya29.fresh")
+    }
+}
+
+test "a reauth keeps the account ID and refuses a different Google account" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        mcpg.testkit.use_memory_config()
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"ya29.fresh","refresh_token":"1//refresh","expires_in":3599}"#)
+        http.ClientStubCtrl.on_get("/oauth2/v2/userinfo", 200, r#"{"email":"ravi@example.org"}"#)
+        let same = session()
+        same.existing_account_id = .Some("id-7")
+        same.existing_email = .Some("ravi@example.org")
+        let _ = handle(mut same, head("/callback?code=c&state=st4te"))
+        assert (same.outcome ?? Outcome { account_id: "", email: "", scopes: [] }).account_id == "id-7"
+        assert (same.outcome ?? Outcome { account_id: "", email: "", scopes: [] }).scopes == same.scopes
+
+        let other = session()
+        other.existing_account_id = .Some("id-8")
+        other.existing_email = .Some("asha@example.org")
+        let response = handle(mut other, head("/callback?code=c&state=st4te"))
+        assert response.starts_with("HTTP/1.1 500 ")
+        assert other.error == "Reauth email mismatch: expected asha@example.org, got ravi@example.org. Pick the correct Google account in the consent screen."
+        assert mcpg.Tokens.load("id-8")? == .None
+    }
+}
+
+test "a token response without a refresh token fails with the revoke hint" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        mcpg.testkit.use_memory_config()
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"ya29.fresh","expires_in":3599}"#)
+        let s = session()
+        let _ = handle(mut s, head("/callback?code=c&state=st4te"))
+        assert s.status == Status.Failed
+        assert s.error == "No refresh token received. Please revoke app access and try again."
+    }
+}
+
+test "Google refusing the code fails the session with Google's reason" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        mcpg.testkit.use_memory_config()
+        http.ClientStubCtrl.on_post("/token", 400, r#"{"error":"invalid_grant","error_description":"Malformed auth code."}"#)
+        let s = session()
+        let response = handle(mut s, head("/callback?code=c&state=st4te"))
+        assert response.ends_with("\r\n\r\nAuthorization failed: invalid_grant")
+        assert s.error == "invalid_grant"
+    }
+}
+
+test "an empty error parameter is ignored, as an absent one is" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        let s = session()
+        let response = handle(mut s, head("/callback?error=&state=st4te"))
+        assert response.ends_with("\r\n\r\nNo authorization code received")
+        assert s.error == "No authorization code received"
+    }
+}

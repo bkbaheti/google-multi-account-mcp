@@ -1,0 +1,86 @@
+/// Shorthand in Drive search queries: `type:document` and `content:keyword`.
+namespace mcpg.drive
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 }
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// Whether `text` holds `prefix` at byte `at`, ignoring ASCII case.
+priv fn has_prefix_at(text: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > text.len() { return false }
+    for n in 0..prefix.len() {
+        let c = text.byte(at + n)
+        let lowered = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lowered != prefix.byte(n) { return false }
+    }
+    true
+}
+
+/// The MIME type a `type:` shorthand names. A value ending in `/` is a family.
+priv fn mime_for(kind: str) -> Option<str> {
+    match kind {
+        "document" => .Some("application/vnd.google-apps.document"),
+        "spreadsheet" => .Some("application/vnd.google-apps.spreadsheet"),
+        "presentation" => .Some("application/vnd.google-apps.presentation"),
+        "folder" => .Some("application/vnd.google-apps.folder"),
+        "form" => .Some("application/vnd.google-apps.form"),
+        "pdf" => .Some("application/pdf"),
+        "image" => .Some("image/"),
+        "video" => .Some("video/"),
+        "audio" => .Some("audio/"),
+        _ => .None,
+    }
+}
+
+/// Replaces each `content:keyword` with `fullText contains 'keyword'`.
+priv fn expand_content(query: str) -> str {
+    let bytes = std.bytes.of_str(query)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        if has_prefix_at(query, at, "content:") {
+            let end = at + 8
+            while end < bytes.len() && !is_space(bytes[end]) { end += 1 }
+            if end > at + 8 {
+                out.push_str("fullText contains '")
+                out.push_bytes(bytes[(at + 8)..end])
+                out.push_str("'")
+                at = end
+                continue
+            }
+        }
+        out.push_byte(bytes[at])
+        at += 1
+    }
+    out.to_str() ?? query.clone()
+}
+
+/// Replaces each known `type:name` with a `mimeType` test. Unknown names stay as written.
+priv fn expand_type(query: str) -> str {
+    let bytes = std.bytes.of_str(query)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        if has_prefix_at(query, at, "type:") {
+            let end = at + 5
+            while end < bytes.len() && is_word(bytes[end]) { end += 1 }
+            if end > at + 5 {
+                let name = std.text.from_utf8_lossy(bytes[(at + 5)..end])
+                match mime_for(mcpg.text.lower(name)) {
+                    .Some(mime) => {
+                        if mime.ends_with("/") { out.push_str("mimeType contains '$mime'") } else { out.push_str("mimeType='$mime'") }
+                    },
+                    .None => out.push_bytes(bytes[at..end]),
+                }
+                at = end
+                continue
+            }
+        }
+        out.push_byte(bytes[at])
+        at += 1
+    }
+    out.to_str() ?? query.clone()
+}
+
+/// Turns the shorthand in `query` into Drive API query syntax. Raw Drive queries pass through.
+pub fn normalize_query(query: str) -> str { expand_type(expand_content(query)) }

@@ -1,0 +1,22 @@
+namespace mcpg
+
+test "memory tokens save, replace, load and remove" {
+    provide { Tokens.Memory } {
+        assert Tokens.load("a")? == .None
+        Tokens.save("a", TokenData { access_token: "t1", refresh_token: "r", expires_at: 5 })?
+        Tokens.save("b", TokenData { access_token: "t2", refresh_token: "r", expires_at: 5 })?
+        Tokens.save("a", TokenData { access_token: "t3", refresh_token: "r", expires_at: 9, scopes: ["s"] })?
+        assert (Tokens.load("a")? ?? TokenData { access_token: "", refresh_token: "", expires_at: 0 }).access_token == "t3"
+        Tokens.remove("a")?
+        Tokens.remove("a")?
+        assert Tokens.load("a")? == .None
+        assert (Tokens.load("b")? ?? TokenData { access_token: "", refresh_token: "", expires_at: 0 }).access_token == "t2"
+    }
+}
+
+test "a token round-trips through the stored JSON shape" {
+    let t = TokenData { access_token: "at", refresh_token: "rt", expires_at: 1798114396726, scopes: ["x", "y"] }
+    assert mcpg.j.compact(t.to_value()) == r#"{"accessToken":"at","refreshToken":"rt","expiresAt":1798114396726,"scopes":["x","y"]}"#
+    assert TokenData.from_value(t.to_value()) == .Some(t)
+    assert TokenData.from_value(mcpg.j.obj([("accessToken", mcpg.j.s("a"))])) == .None
+}

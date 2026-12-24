@@ -1,0 +1,20 @@
+namespace mcpg.testkit
+
+test "a reply's code, fields and compact text are read from its JSON" {
+    let reply = mcpg.errors.account_not_found("work").reply()
+    assert code_of(reply) == "ACCOUNT_NOT_FOUND"
+    assert field(reply, "message") == "Account not found: work" && field(reply, "none") == ""
+    assert compact(reply) == r#"{"code":"ACCOUNT_NOT_FOUND","message":"Account not found: work","details":{"accountId":"work"}}"#
+    assert pretty(r#"{"a":[1]}"#) == "{\n  \"a\": [\n    1\n  ]\n}"
+    assert code_of(mcpg.text("plain words")) == ""
+}
+
+test "recorded requests list as method and url, and a stub answers its exact path" {
+    provide { http.Client.Stub(.empty()) } {
+        stub(http.Method.Post, "/calendar/v3/freeBusy", 200, r#"{"calendars":{}}"#)
+        let reply = mcpg.api.with_json(http.Method.Post, "tok", "https://www.googleapis.com/calendar/v3/freeBusy", [], mcpg.j.obj([("timeMin", mcpg.j.s("2026-04-02T00:00:00Z"))]))?
+        assert mcpg.j.compact(reply) == r#"{"calendars":{}}"#
+        assert sent_lines() == ["POST https://www.googleapis.com/calendar/v3/freeBusy"]
+        assert body_text(http.ClientStubCtrl.requests()[0]) == r#"{"timeMin":"2026-04-02T00:00:00Z"}"#
+    }
+}

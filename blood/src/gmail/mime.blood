@@ -1,0 +1,191 @@
+/// Builds the MIME text of an email: headers, a plain-text body paired with generated HTML,
+/// and attachments.
+namespace mcpg.gmail.mime
+
+/// A file to attach. `data` is standard base64.
+@derive(Eq, Show)
+pub struct Attachment {
+    pub filename: str
+    pub mime_type: str
+    pub data: str
+}
+
+/// What a message is built from. Empty optional fields are left out of the headers.
+pub struct Options {
+    pub to: str
+    pub subject: str
+    pub body: str
+    pub cc: str = ""
+    pub bcc: str = ""
+    pub in_reply_to: str = ""
+    pub references: str = ""
+    pub attachments: Vec<Attachment> = []
+    /// `"text"` (the default) or `"html"`.
+    pub body_format: str = "text"
+}
+
+priv const BOUNDARY_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+/// A fresh multipart boundary: a fixed prefix and 24 random letters or digits.
+pub fn boundary() -> str needs { std.sys.Random } {
+    let random = std.sys.Random.bytes(24) ?? std.rand.stream_bytes(24, 24)
+    let out = std.bytes.Bytes.new()
+    out.push_str("----=_Part_")
+    for b in random { out.push_byte(BOUNDARY_CHARS.byte(b.to_u64() % 62)) }
+    out.to_str() ?? "----=_Part_"
+}
+
+/// A header value with non-ASCII characters as an RFC 2047 encoded word; ASCII stays as it is.
+pub fn encode_header(value: str) -> str {
+    for n in 0..value.len() {
+        if value.byte(n) > 127 { return "=?UTF-8?B?${mcpg.files.base64(value)}?=" }
+    }
+    value.clone()
+}
+
+/// Base64 text split into 76-character lines joined by CRLF.
+pub fn chunk_base64(data: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + data.len() / 38 + 2)
+    for n in 0..data.len() {
+        if n > 0 && n % 76 == 0 { out.push_str("\r\n") }
+        out.push_byte(data.byte(n))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn escape_html(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// Every line ending as a bare `\n`.
+priv fn unix_lines(value: str) -> str { value.replace("\r\n", "\n").replace("\r", "\n") }
+
+/// Every line ending as CRLF, as MIME bodies need.
+pub fn to_crlf(value: str) -> str { unix_lines(value).replace("\n", "\r\n") }
+
+/// The paragraphs of a body: runs of lines separated by blank lines. Empty ones are dropped.
+priv fn paragraphs(body: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let current: Vec<str> = []
+    let has_text = false
+    for line in unix_lines(body).split("\n") {
+        if line == "" {
+            if current.len() > 0 {
+                if has_text { out.push(current.clone()) }
+                current = []
+                has_text = false
+            }
+        } else {
+            current.push(line.clone())
+            if line.trim() != "" { has_text = true }
+        }
+    }
+    if current.len() > 0 && has_text { out.push(current) }
+    out
+}
+
+/// A plain-text body as minimal HTML that keeps the author's line breaks: a single newline
+/// becomes `<br>` and a blank line starts a new `<p>`. Markup characters are escaped, and no
+/// Markdown is rendered.
+pub fn text_to_html(body: str) -> str {
+    let blocks: Vec<str> = []
+    for lines in paragraphs(body) {
+        let escaped: Vec<str> = []
+        for line in lines { escaped.push(escape_html(line)) }
+        blocks.push("<p>${std.text.join(escaped, "<br>")}</p>")
+    }
+    std.text.join(blocks, "\r\n")
+}
+
+/// The two alternative parts, plain text first: a mail client shows the last part it
+/// understands, so HTML must come after the text.
+priv fn alternative_parts(body: str, marker: str, mut lines: Vec<str>) {
+    lines.push("--$marker")
+    lines.push("Content-Type: text/plain; charset=utf-8")
+    lines.push("Content-Transfer-Encoding: 8bit")
+    lines.push("")
+    lines.push(to_crlf(body))
+    lines.push("")
+    lines.push("--$marker")
+    lines.push("Content-Type: text/html; charset=utf-8")
+    lines.push("Content-Transfer-Encoding: 8bit")
+    lines.push("")
+    lines.push(text_to_html(body))
+    lines.push("")
+    lines.push("--$marker--")
+}
+
+priv fn head_lines(options: Options, mut lines: Vec<str>) {
+    lines.push("To: ${options.to}")
+    if options.cc != "" { lines.push("Cc: ${options.cc}") }
+    if options.bcc != "" { lines.push("Bcc: ${options.bcc}") }
+    lines.push("Subject: ${encode_header(options.subject)}")
+    if options.in_reply_to != "" { lines.push("In-Reply-To: ${options.in_reply_to}") }
+    if options.references != "" { lines.push("References: ${options.references}") }
+    lines.push("MIME-Version: 1.0")
+}
+
+priv fn body_lines(options: Options, mut lines: Vec<str>) needs { std.sys.Random } {
+    if options.body_format == "html" {
+        lines.push("Content-Type: text/html; charset=utf-8")
+        lines.push("Content-Transfer-Encoding: 8bit")
+        lines.push("")
+        lines.push(options.body.clone())
+    } else {
+        let marker = boundary()
+        lines.push("Content-Type: multipart/alternative; boundary=\"$marker\"")
+        lines.push("")
+        alternative_parts(options.body, marker, mut lines)
+    }
+}
+
+priv fn join_crlf(lines: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for line in lines {
+        if !first { out.push_str("\r\n") }
+        first = false
+        out.push_str(line)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The MIME text of a message. With attachments the layout is `multipart/mixed` holding the
+/// body part and one part per attachment; the inner boundary differs from the outer one.
+pub fn build(options: Options) -> Vec<u8> needs { std.sys.Random } {
+    let lines: Vec<str> = []
+    head_lines(options, mut lines)
+    if options.attachments.len() == 0 {
+        body_lines(options, mut lines)
+        return join_crlf(lines)
+    }
+    let marker = boundary()
+    lines.push("Content-Type: multipart/mixed; boundary=\"$marker\"")
+    lines.push("")
+    lines.push("--$marker")
+    body_lines(options, mut lines)
+    lines.push("")
+    for attachment in options.attachments {
+        let name = encode_header(attachment.filename)
+        lines.push("--$marker")
+        lines.push("Content-Type: ${attachment.mime_type}; name=\"$name\"")
+        lines.push("Content-Transfer-Encoding: base64")
+        lines.push("Content-Disposition: attachment; filename=\"$name\"")
+        lines.push("")
+        lines.push(std.text.from_utf8_lossy(chunk_base64(attachment.data)))
+        lines.push("")
+    }
+    lines.push("--$marker--")
+    join_crlf(lines)
+}
+
+/// The message as Gmail's `raw` field wants it: base64url without padding.
+pub fn raw(options: Options) -> str needs { std.sys.Random } { mcpg.files.base64url(build(options)) }
+
+/// The request body for creating or updating a draft.
+pub fn draft_body(options: Options, thread_id: str) -> std.json.Value needs { std.sys.Random } {
+    let message = std.json.object()
+    message.push("raw", mcpg.j.s(raw(options)))
+    if thread_id != "" { message.push("threadId", mcpg.j.s(thread_id)) }
+    mcpg.j.obj([("message", message.finish())])
+}

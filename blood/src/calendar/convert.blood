@@ -1,0 +1,166 @@
+/// Google's Calendar resources turned into the shapes the tools return.
+namespace mcpg.calendar
+
+/// Roles that may write events. `writerWithoutPrivateAccess` writes too; it only hides the
+/// details of private events.
+priv fn can_edit(role: str) -> bool { role == "owner" || role == "writer" || role == "writerWithoutPrivateAccess" }
+
+pub fn convert_calendar_info(c: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", mcpg.j.s(mcpg.j.text(c, "id")))
+    out.push("summary", mcpg.j.s(mcpg.j.text(c, "summary")))
+    mcpg.j.copy_filled(mut out, c, "description")
+    mcpg.j.copy_filled(mut out, c, "timeZone")
+    mcpg.j.copy_present(mut out, c, "primary")
+    mcpg.j.copy_filled(mut out, c, "summaryOverride")
+    if mcpg.j.filled(c, "accessRole") is .Some(role) {
+        out.push("accessRole", mcpg.j.s(role))
+        out.push("canEdit", mcpg.j.b(can_edit(role)))
+    }
+    mcpg.j.copy_filled(mut out, c, "backgroundColor")
+    mcpg.j.copy_present(mut out, c, "selected")
+    mcpg.j.copy_present(mut out, c, "hidden")
+    mcpg.j.copy_present(mut out, c, "deleted")
+    out.finish()
+}
+
+priv fn convert_date_time(dt: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    mcpg.j.copy_filled(mut out, dt, "dateTime")
+    mcpg.j.copy_filled(mut out, dt, "date")
+    mcpg.j.copy_filled(mut out, dt, "timeZone")
+    out.finish()
+}
+
+priv fn convert_person(p: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    mcpg.j.copy_filled(mut out, p, "email")
+    mcpg.j.copy_filled(mut out, p, "displayName")
+    out.finish()
+}
+
+priv fn convert_attendee(a: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("email", mcpg.j.s(mcpg.j.text(a, "email")))
+    mcpg.j.copy_filled(mut out, a, "displayName")
+    if mcpg.j.filled(a, "responseStatus") is .Some(status) {
+        if status == "needsAction" || status == "declined" || status == "tentative" || status == "accepted" {
+            out.push("responseStatus", mcpg.j.s(status))
+        }
+    }
+    mcpg.j.copy_present(mut out, a, "organizer")
+    mcpg.j.copy_present(mut out, a, "self")
+    out.finish()
+}
+
+priv fn convert_entry_point(ep: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let fields: Vec<str> = ["entryPointType", "uri", "label", "pin", "meetingCode", "accessCode", "passcode", "password", "regionCode"]
+    for key in fields { mcpg.j.copy_filled(mut out, ep, key) }
+    out.finish()
+}
+
+/// The status of a conference still being created: `createRequest.status.statusCode`.
+pub fn create_request_status(conference: std.json.Value) -> Option<str> {
+    let .Some(request) = mcpg.j.get_object(conference, "createRequest") else { return .None }
+    let .Some(status) = mcpg.j.get_object(request, "status") else { return .None }
+    mcpg.j.filled(status, "statusCode")
+}
+
+priv fn convert_conference_data(c: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    mcpg.j.copy_filled(mut out, c, "conferenceId")
+    if mcpg.j.get_object(c, "conferenceSolution") is .Some(given) {
+        let solution = std.json.object()
+        mcpg.j.copy_filled(mut solution, given, "name")
+        if mcpg.j.get_object(given, "key") is .Some(key) {
+            if mcpg.j.filled(key, "type") is .Some(kind) { solution.push("type", mcpg.j.s(kind)) }
+        }
+        mcpg.j.copy_filled(mut solution, given, "iconUri")
+        out.push("conferenceSolution", solution.finish())
+    }
+    let entry_points = mcpg.j.get_items(c, "entryPoints")
+    if entry_points.len() > 0 {
+        let converted: Vec<std.json.Value> = []
+        for ep in entry_points { converted.push(convert_entry_point(ep)) }
+        out.push("entryPoints", mcpg.j.arr(converted))
+    }
+    // Conferences are created asynchronously: the status tells "no link yet" from "no video".
+    if create_request_status(c) is .Some(status) { out.push("status", mcpg.j.s(status)) }
+    mcpg.j.copy_filled(mut out, c, "notes")
+    out.finish()
+}
+
+pub fn convert_event(e: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", mcpg.j.s(mcpg.j.text(e, "id")))
+    mcpg.j.copy_filled(mut out, e, "summary")
+    mcpg.j.copy_filled(mut out, e, "description")
+    mcpg.j.copy_filled(mut out, e, "location")
+    if mcpg.j.get_object(e, "start") is .Some(start) { out.push("start", convert_date_time(start)) }
+    if mcpg.j.get_object(e, "end") is .Some(end) { out.push("end", convert_date_time(end)) }
+    mcpg.j.copy_filled(mut out, e, "status")
+    if mcpg.j.get_object(e, "creator") is .Some(creator) { out.push("creator", convert_person(creator)) }
+    if mcpg.j.get_object(e, "organizer") is .Some(organizer) { out.push("organizer", convert_person(organizer)) }
+    let attendees = mcpg.j.get_items(e, "attendees")
+    if attendees.len() > 0 {
+        let converted: Vec<std.json.Value> = []
+        for a in attendees { converted.push(convert_attendee(a)) }
+        out.push("attendees", mcpg.j.arr(converted))
+    }
+    if mcpg.j.get(e, "recurrence") is .Some(recurrence) {
+        if recurrence.is_array() && recurrence.len() > 0 { out.push("recurrence", recurrence) }
+    }
+    mcpg.j.copy_filled(mut out, e, "recurringEventId")
+    mcpg.j.copy_filled(mut out, e, "htmlLink")
+    mcpg.j.copy_filled(mut out, e, "created")
+    mcpg.j.copy_filled(mut out, e, "updated")
+    mcpg.j.copy_filled(mut out, e, "hangoutLink")
+    if mcpg.j.get_object(e, "conferenceData") is .Some(conference) { out.push("conferenceData", convert_conference_data(conference)) }
+    mcpg.j.copy_filled(mut out, e, "colorId")
+    out.finish()
+}
+
+/// How many attendees a converted event lists.
+pub fn attendee_count(event: std.json.Value) -> u64 { mcpg.j.get_items(event, "attendees").len() }
+
+priv fn convert_palette(colors: std.json.Value, named: bool) -> std.json.Value {
+    let out = std.json.object()
+    for id in mcpg.j.js_keys(colors) {
+        let color = mcpg.j.get(colors, id) ?? mcpg.j.null()
+        let entry = std.json.object()
+        mcpg.j.copy_filled(mut entry, color, "background")
+        mcpg.j.copy_filled(mut entry, color, "foreground")
+        if named {
+            if event_color_name(id) is .Some(name) { entry.push("name", mcpg.j.s(name)) }
+        }
+        out.push(id, entry.finish())
+    }
+    out.finish()
+}
+
+/// The colour palettes, with the Calendar UI name added to each event colour.
+pub fn convert_colors(response: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("event", convert_palette(mcpg.j.get(response, "event") ?? mcpg.j.null(), true))
+    out.push("calendar", convert_palette(mcpg.j.get(response, "calendar") ?? mcpg.j.null(), false))
+    mcpg.j.copy_filled(mut out, response, "updated")
+    out.finish()
+}
+
+pub fn convert_free_busy(response: std.json.Value) -> std.json.Value {
+    let calendars = std.json.object()
+    let given = mcpg.j.get(response, "calendars") ?? mcpg.j.null()
+    for id in mcpg.j.js_keys(given) {
+        let busy: Vec<std.json.Value> = []
+        let data = mcpg.j.get(given, id) ?? mcpg.j.null()
+        for slot in mcpg.j.get_items(data, "busy") {
+            busy.push(mcpg.j.obj([
+                ("start", mcpg.j.s(mcpg.j.text(slot, "start"))),
+                ("end", mcpg.j.s(mcpg.j.text(slot, "end"))),
+            ]))
+        }
+        calendars.push(id, mcpg.j.obj([("busy", mcpg.j.arr(busy))]))
+    }
+    mcpg.j.obj([("calendars", calendars.finish())])
+}

@@ -1,0 +1,252 @@
+/// The Calendar tools: gates, confirmation rules and replies.
+namespace mcpg.calendar
+
+/// Reading events is authorized by either calendar capability, and `calendar:read` is the
+/// narrow one to suggest. There is no escalation: nothing a read call reaches with
+/// `calendar:write` is out of reach with `calendar:read`.
+pub fn read_or_write_gate() -> mcpg.caps.Gate { mcpg.caps.gate_any(["calendar:read", "calendar:write"], "calendar:read") }
+
+/// The gate each Calendar tool sits behind, or `None` when `name` is not a Calendar tool.
+/// Listing calendars, free/busy and the colour palette accept only `calendar:read`: Google
+/// does not authorize them under `calendar.events`.
+pub fn gate_for(name: str) -> Option<mcpg.caps.Gate> {
+    match name {
+        "calendar_list_calendars" | "calendar_list_colors" | "calendar_freebusy" => .Some(mcpg.caps.gate("calendar:read")),
+        "calendar_list_events" | "calendar_get_event" | "calendar_search_events" => .Some(read_or_write_gate()),
+        "calendar_create_event" | "calendar_update_event" | "calendar_delete_event" | "calendar_rsvp" | "calendar_move_event" => .Some(mcpg.caps.gate("calendar:write")),
+        _ => .None,
+    }
+}
+
+/// Why attaching an existing meeting code needs a confirmation: access stays tied to the
+/// original event's guest list.
+priv const MEETING_CODE_REUSE_WARNING: str = "Reusing an existing meeting code keeps the conference's access bound to the original event's guest list: people from that event may reach this meeting's recordings and chat, and guests of this event may have to request to join. Set confirm: true to proceed."
+
+/// Every `calendar_update_event` argument a guest could notice. An update that sets none of
+/// them and changes the colour is colour-only, and skips the attendee confirmation.
+pub fn changes_the_event() -> Vec<str> {
+    ["summary", "start", "end", "description", "location", "attendees", "timeZone", "addMeet", "meetingCode", "removeConferencing"]
+}
+
+/// The one conferencing request the arguments describe, or `None` for none. The options are
+/// exclusive: a caller who asks for two gets an error, not one of them. `allow_remove` is
+/// false for tools without `removeConferencing`.
+pub fn resolve_conferencing(args: std.json.Value, allow_remove: bool) -> Option<Conferencing> fails { mcpg.ToolError } {
+    let add_meet = mcpg.j.get_bool(args, "addMeet") ?? false
+    let meeting_code = mcpg.j.get_str(args, "meetingCode")
+    let remove = allow_remove && (mcpg.j.get_bool(args, "removeConferencing") ?? false)
+    let requested: Vec<str> = []
+    if add_meet { requested.push("addMeet") }
+    // Presence, not truthiness: an empty meeting code is a malformed code, not no code.
+    if meeting_code is .Some(_) { requested.push("meetingCode") }
+    if remove { requested.push("removeConferencing") }
+    if requested.len() > 1 {
+        fail mcpg.errors.validation("Only one conferencing option may be set, but ${std.text.join(requested, " and ")} were given.", .Some("conferencing"))
+    }
+    if add_meet { return .Some(Conferencing.GoogleMeet) }
+    if meeting_code is .Some(given) {
+        let code = try { normalize_meeting_code(given)? } catch { mcpg.Failure { message, .. } => fail mcpg.errors.validation(message, .Some("conferencing")) }
+        return .Some(Conferencing.Existing(code))
+    }
+    if remove { return .Some(Conferencing.Remove) }
+    .None
+}
+
+/// The colour change the arguments describe. `allow_reset` is false for tools without
+/// `resetColor`.
+pub fn resolve_event_color(args: std.json.Value, allow_reset: bool) -> ColorChange fails { mcpg.ToolError } {
+    let color_id = mcpg.j.get_str(args, "colorId")
+    let reset = allow_reset && (mcpg.j.get_bool(args, "resetColor") ?? false)
+    if color_id is .Some(_) && reset {
+        fail mcpg.errors.validation("Only one of colorId and resetColor may be set, but both were given.", .Some("colorId"))
+    }
+    if reset { return ColorChange.Reset }
+    if color_id is .Some(given) {
+        let id = try { resolve_event_color_id(given)? } catch { mcpg.Failure { message, .. } => fail mcpg.errors.validation(message, .Some("colorId")) }
+        return ColorChange.Set(id)
+    }
+    ColorChange.Keep
+}
+
+/// Whether an update changes nothing but the event's colour.
+pub fn is_color_only_update(args: std.json.Value, color: ColorChange) -> bool {
+    if color == ColorChange.Keep { return false }
+    for field in changes_the_event() {
+        if mcpg.j.has(args, field) { return false }
+    }
+    true
+}
+
+priv fn account_ref(args: std.json.Value) -> str { mcpg.j.text(args, "accountId") }
+
+priv fn token_for(args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    mcpg.auth.access_token(account_ref(args))?
+}
+
+priv fn list_calendars_tool(args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let options = ListCalendarsOptions {
+        max_results: mcpg.j.get_f64(args, "maxResults"),
+        page_token: mcpg.j.get_str(args, "pageToken"),
+        show_hidden: mcpg.j.get_bool(args, "showHidden"),
+        show_deleted: mcpg.j.get_bool(args, "showDeleted"),
+    }
+    mcpg.ok(list_calendars(token_for(args)?, options)?)
+}
+
+priv fn list_events_tool(args: std.json.Value, searching: bool) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let options = ListEventsOptions {
+        calendar_id: mcpg.j.get_str(args, "calendarId"),
+        query: if searching { .Some(mcpg.j.text(args, "query")) } else { .None },
+        time_min: mcpg.j.get_str(args, "timeMin"),
+        time_max: mcpg.j.get_str(args, "timeMax"),
+        max_results: mcpg.j.get_f64(args, "maxResults"),
+        page_token: if searching { .None } else { mcpg.j.get_str(args, "pageToken") },
+    }
+    mcpg.ok(list_events(token_for(args)?, options)?)
+}
+
+priv fn create_event_tool(args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } fails { mcpg.ToolError, mcpg.Failure } {
+    let conferencing = resolve_conferencing(args, false)?
+    let color = resolve_event_color(args, false)?
+    let attendees = mcpg.j.texts(args, "attendees")
+    let has_attendees = attendees.len() > 0
+    let reusing_code = mcpg.j.has(args, "meetingCode")
+
+    // Attendees get invited, and a reused meeting code carries the original event's access.
+    // Both are reported together, so a caller sees everything one confirm authorises.
+    if (has_attendees || reusing_code) && !(mcpg.j.get_bool(args, "confirm") ?? false) {
+        let operations: Vec<str> = []
+        let hints: Vec<str> = []
+        if has_attendees {
+            operations.push("create event with ${attendees.len()} attendee(s)")
+            hints.push("This will send calendar invitations.")
+        }
+        if reusing_code {
+            operations.push("attach an existing meeting code")
+            hints.push(MEETING_CODE_REUSE_WARNING.clone())
+        }
+        fail mcpg.errors.confirmation_required(std.text.join(operations, " and "), .Some(std.text.join(hints, " ")))
+    }
+
+    let time_zone = mcpg.j.text(args, "timeZone")
+    let input = EventInput {
+        summary: mcpg.j.text(args, "summary"),
+        start: date_time_input(mcpg.j.text(args, "start"), time_zone),
+        end: date_time_input(mcpg.j.text(args, "end"), time_zone),
+        description: mcpg.j.get_str(args, "description"),
+        location: mcpg.j.get_str(args, "location"),
+        attendees: if has_attendees { .Some(attendees) } else { .None },
+        recurrence: mcpg.j.get_strs(args, "recurrence"),
+        conferencing,
+        color_id: match color {
+            .Set(id) => .Some(id),
+            _ => .None,
+        },
+    }
+    mcpg.ok(create_event(token_for(args)?, input, mcpg.j.get_str(args, "calendarId"))?)
+}
+
+priv fn update_event_tool(args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } fails { mcpg.ToolError, mcpg.Failure } {
+    let conferencing = resolve_conferencing(args, true)?
+    let color = resolve_event_color(args, true)?
+    let color_only = is_color_only_update(args, color)
+    let event_id = mcpg.j.text(args, "eventId")
+    let calendar_id = mcpg.j.get_str(args, "calendarId")
+    let attendees = mcpg.j.get_strs(args, "attendees")
+    let token = ""
+
+    // A colour-only update mails nobody, so there is nothing for a confirm to authorise.
+    if !(mcpg.j.get_bool(args, "confirm") ?? false) && !color_only {
+        let operations: Vec<str> = []
+        let hints: Vec<str> = []
+        let adding = (attendees.clone() ?? []).len()
+        if adding > 0 {
+            operations.push("update event with $adding attendee(s)")
+            hints.push("This will send calendar notifications to attendees.")
+        } else {
+            // No new attendee list, so the existing one decides whether anybody is notified.
+            token = token_for(args)?
+            let existing = attendee_count(get_event(token, event_id, calendar_id)?)
+            if existing > 0 {
+                operations.push("update event with $existing existing attendee(s)")
+                hints.push("This event has attendees who will be notified of changes.")
+            }
+        }
+        if mcpg.j.has(args, "meetingCode") {
+            operations.push("attach an existing meeting code")
+            hints.push(MEETING_CODE_REUSE_WARNING.clone())
+        }
+        if operations.len() > 0 {
+            fail mcpg.errors.confirmation_required(std.text.join(operations, " and "), .Some(std.text.join(hints, " ")))
+        }
+    }
+
+    let time_zone = mcpg.j.text(args, "timeZone")
+    let updates = EventUpdate {
+        summary: mcpg.j.get_str(args, "summary"),
+        description: mcpg.j.get_str(args, "description"),
+        location: mcpg.j.get_str(args, "location"),
+        start: match mcpg.j.get_str(args, "start") {
+            .Some(value) => .Some(date_time_input(value, time_zone)),
+            .None => .None,
+        },
+        end: match mcpg.j.get_str(args, "end") {
+            .Some(value) => .Some(date_time_input(value, time_zone)),
+            .None => .None,
+        },
+        attendees,
+        conferencing,
+        color,
+    }
+    if token == "" { token = token_for(args)? }
+    mcpg.ok(update_event(token, event_id, updates, calendar_id)?)
+}
+
+priv fn delete_event_tool(args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.ToolError, mcpg.Failure } {
+    let token = token_for(args)?
+    let event_id = mcpg.j.text(args, "eventId")
+    let calendar_id = mcpg.j.get_str(args, "calendarId")
+    // The event is read first: its guests decide whether a confirmation is needed.
+    let guests = attendee_count(get_event(token, event_id, calendar_id)?)
+    if guests > 0 && !(mcpg.j.get_bool(args, "confirm") ?? false) {
+        fail mcpg.errors.confirmation_required("delete event with $guests attendee(s)", .Some("Attendees will be notified of the cancellation. Set confirm: true to proceed."))
+    }
+    delete_event(token, event_id, calendar_id)?
+    mcpg.ok(mcpg.j.obj([("success", mcpg.j.b(true)), ("message", mcpg.j.s("Event deleted"))]))
+}
+
+/// Runs a tool whose gate has passed.
+priv fn run(name: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } fails { mcpg.ToolError, mcpg.Failure } {
+    match name {
+        "calendar_list_calendars" => list_calendars_tool(args)?,
+        "calendar_list_colors" => mcpg.ok(list_colors(token_for(args)?)?),
+        "calendar_list_events" => list_events_tool(args, false)?,
+        "calendar_search_events" => list_events_tool(args, true)?,
+        "calendar_get_event" => mcpg.ok(get_event(token_for(args)?, mcpg.j.text(args, "eventId"), mcpg.j.get_str(args, "calendarId"))?),
+        "calendar_freebusy" => mcpg.ok(free_busy(token_for(args)?, mcpg.j.text(args, "timeMin"), mcpg.j.text(args, "timeMax"), mcpg.j.get_strs(args, "calendarIds"))?),
+        "calendar_create_event" => create_event_tool(args)?,
+        "calendar_update_event" => update_event_tool(args)?,
+        "calendar_delete_event" => delete_event_tool(args)?,
+        "calendar_rsvp" => mcpg.ok(rsvp(token_for(args)?, mcpg.j.text(args, "eventId"), mcpg.j.text(args, "response"), mcpg.j.get_str(args, "calendarId"))?),
+        "calendar_move_event" => mcpg.ok(move_event(token_for(args)?, mcpg.j.text(args, "eventId"), mcpg.j.text(args, "destinationCalendarId"), mcpg.j.get_str(args, "sourceCalendarId"))?),
+        _ => fail mcpg.errors.internal("Unknown calendar tool: $name"),
+    }
+}
+
+/// Runs one Calendar tool. `None` when `name` is not a Calendar tool.
+pub fn call(name: str, args: std.json.Value) -> Option<mcpg.Reply> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } {
+    let .Some(gate) = gate_for(name) else { return .None }
+    // The gate runs before the tool. A config file that cannot be read is reported as it is.
+    let refusal: Option<mcpg.Reply> = try {
+        let _ = mcpg.accounts.require(account_ref(args), gate)?
+        .None
+    } catch {
+        mcpg.ToolError { code, message, details } => .Some(mcpg.ToolError { code, message, details }.reply()),
+        mcpg.Failure { message, .. } => .Some(mcpg.Reply { text: message, is_error: true }),
+    }
+    if refusal is .Some(reply) { return .Some(reply) }
+    .Some(try { run(name, args)? } catch {
+        mcpg.ToolError { code, message, details } => mcpg.ToolError { code, message, details }.reply(),
+        mcpg.Failure { message, .. } => mcpg.errors.from_message(message).reply(),
+    })
+}

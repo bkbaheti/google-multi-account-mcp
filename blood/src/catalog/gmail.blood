@@ -1,0 +1,152 @@
+/// Gmail tools. Names, descriptions and argument schemas as `tools/list` shows them.
+namespace mcpg.catalog
+
+pub fn gmail() -> Vec<mcpg.ToolDef> {
+    [
+        mcpg.ToolDef {
+            name: "gmail_search_messages",
+            description: r#"Search for messages in Gmail using Gmail search syntax (e.g., "from:user@example.com", "subject:hello", "is:unread")"#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"query":{"type":"string","description":"Gmail search query"},"maxResults":{"description":"Maximum number of results (default: 20)","type":"number"},"pageToken":{"description":"Token for pagination","type":"string"}},"required":["accountId","query"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_get_message",
+            description: r#"Get a single Gmail message by ID with headers and body content"#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"messageId":{"type":"string","description":"The message ID"},"format":{"description":"Response format (default: full)","type":"string","enum":["minimal","metadata","full"]},"metadataHeaders":{"description":"Only with format=\"metadata\": restrict the headers Gmail returns to these names (e.g. [\"From\",\"Cc\",\"List-Unsubscribe\"]). Named headers are also echoed back verbatim under \"headers\". Ignored for other formats.","type":"array","items":{"type":"string"}}},"required":["accountId","messageId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_get_messages_batch",
+            description: r#"Fetch multiple Gmail messages in a single call. More efficient than fetching individually. Limited to 50 messages per call."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"messageIds":{"type":"array","items":{"type":"string"},"description":"Array of message IDs to fetch (max 50)"},"format":{"description":"Response format (default: full)","type":"string","enum":["minimal","metadata","full"]},"metadataHeaders":{"description":"Only with format=\"metadata\": restrict the headers Gmail returns to these names (e.g. [\"From\",\"Cc\",\"List-Unsubscribe\"]). Named headers are also echoed back verbatim under \"headers\". Ignored for other formats.","type":"array","items":{"type":"string"}}},"required":["accountId","messageIds"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_get_thread",
+            description: r#"Get a Gmail thread with all its messages"#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"threadId":{"type":"string","description":"The thread ID"},"format":{"description":"Response format (default: full)","type":"string","enum":["minimal","metadata","full"]},"metadataHeaders":{"description":"Only with format=\"metadata\": restrict the headers Gmail returns to these names (e.g. [\"From\",\"Cc\",\"List-Unsubscribe\"]). Named headers are also echoed back verbatim under \"headers\". Ignored for other formats.","type":"array","items":{"type":"string"}}},"required":["accountId","threadId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_create_draft",
+            description: r#"Create a draft email. The draft can be reviewed, updated, and sent later. Requires compose or full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"to":{"type":"string","description":"Recipient email address(es), comma-separated for multiple"},"subject":{"type":"string","description":"Email subject"},"body":{"type":"string","description":"Email body (plain text, or HTML when bodyFormat=\"html\")"},"cc":{"description":"CC email address(es), comma-separated for multiple","type":"string"},"bcc":{"description":"BCC email address(es), comma-separated for multiple","type":"string"},"threadId":{"description":"Thread ID to reply in (for continuing a conversation)","type":"string"},"inReplyTo":{"description":"Message-ID of the message being replied to","type":"string"},"references":{"description":"References header for threading","type":"string"},"bodyFormat":{"description":"Body content type. \"text\" (default) is correct for almost all cases: the body is sent as multipart/alternative, pairing your text verbatim with a generated HTML version, so line breaks, lists and sign-offs render correctly in web clients without you writing any markup. Use \"html\" only when you are supplying your own HTML markup, in which case the body is sent as-is and you are responsible for escaping it.","type":"string","enum":["text","html"]}},"required":["accountId","to","subject","body"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_update_draft",
+            description: r#"Update an existing draft email. Replaces the entire draft content. Requires compose or full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"draftId":{"type":"string","description":"The draft ID to update"},"to":{"type":"string","description":"Recipient email address(es), comma-separated for multiple"},"subject":{"type":"string","description":"Email subject"},"body":{"type":"string","description":"Email body (plain text, or HTML when bodyFormat=\"html\")"},"cc":{"description":"CC email address(es), comma-separated for multiple","type":"string"},"bcc":{"description":"BCC email address(es), comma-separated for multiple","type":"string"},"threadId":{"description":"Thread ID (for continuing a conversation)","type":"string"},"inReplyTo":{"description":"Message-ID of the message being replied to","type":"string"},"references":{"description":"References header for threading","type":"string"},"bodyFormat":{"description":"Body content type. \"text\" (default) is correct for almost all cases: the body is sent as multipart/alternative, pairing your text verbatim with a generated HTML version, so line breaks, lists and sign-offs render correctly in web clients without you writing any markup. Use \"html\" only when you are supplying your own HTML markup, in which case the body is sent as-is and you are responsible for escaping it.","type":"string","enum":["text","html"]}},"required":["accountId","draftId","to","subject","body"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_get_draft",
+            description: r#"Get a draft email with full content for preview before sending"#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"draftId":{"type":"string","description":"The draft ID to retrieve"}},"required":["accountId","draftId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_send_draft",
+            description: r#"Send a draft email. IMPORTANT: This will actually send the email. You MUST pass confirm: true to proceed. Requires compose or full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"draftId":{"type":"string","description":"The draft ID to send"},"confirm":{"type":"boolean","description":"REQUIRED: Must be true to actually send. This is a safety gate to prevent accidental sends."}},"required":["accountId","draftId","confirm"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_delete_draft",
+            description: r#"Delete a draft email"#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"draftId":{"type":"string","description":"The draft ID to delete"}},"required":["accountId","draftId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_reply_in_thread",
+            description: r#"Reply to an existing email thread. Creates a draft reply and optionally sends it. Requires compose or full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"threadId":{"type":"string","description":"The thread ID to reply in"},"to":{"type":"string","description":"Recipient email address(es)"},"subject":{"type":"string","description":"Email subject (typically Re: original subject)"},"body":{"type":"string","description":"Reply body (plain text, or HTML when bodyFormat=\"html\")"},"inReplyTo":{"type":"string","description":"Message-ID of the message being replied to"},"references":{"type":"string","description":"References header (Message-ID chain for threading)"},"cc":{"description":"CC email address(es)","type":"string"},"bcc":{"description":"BCC email address(es)","type":"string"},"bodyFormat":{"description":"Body content type. \"text\" (default) is correct for almost all cases: the body is sent as multipart/alternative, pairing your text verbatim with a generated HTML version, so line breaks, lists and sign-offs render correctly in web clients without you writing any markup. Use \"html\" only when you are supplying your own HTML markup, in which case the body is sent as-is and you are responsible for escaping it.","type":"string","enum":["text","html"]},"sendImmediately":{"description":"If true AND confirm is true, send immediately instead of creating a draft","type":"boolean"},"confirm":{"description":"Required if sendImmediately is true. Safety gate for sending.","type":"boolean"}},"required":["accountId","threadId","to","subject","body","inReplyTo","references"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_list_labels",
+            description: r#"List all Gmail labels (system labels like INBOX, SENT, etc. and custom user labels). Requires readonly or full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"}},"required":["accountId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_modify_labels",
+            description: r#"Add or remove labels from a Gmail message. Use label IDs (e.g., "INBOX", "STARRED", "IMPORTANT", or custom label IDs). Requires full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"messageId":{"type":"string","description":"The message ID to modify"},"addLabelIds":{"description":"Label IDs to add (e.g., [\"STARRED\", \"IMPORTANT\"])","type":"array","items":{"type":"string"}},"removeLabelIds":{"description":"Label IDs to remove (e.g., [\"UNREAD\"])","type":"array","items":{"type":"string"}}},"required":["accountId","messageId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_batch_modify_labels",
+            description: r#"Apply label changes to multiple messages in one operation. More efficient than individual modifications. Limited to 1000 messages. Requires full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"messageIds":{"type":"array","items":{"type":"string"},"description":"Array of message IDs to modify (max 1000)"},"addLabelIds":{"description":"Label IDs to add to all messages","type":"array","items":{"type":"string"}},"removeLabelIds":{"description":"Label IDs to remove from all messages","type":"array","items":{"type":"string"}},"confirm":{"description":"Set to true to confirm bulk operation (required for >100 messages)","type":"boolean"}},"required":["accountId","messageIds"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_create_label",
+            description: r#"Create a new Gmail label with optional color and visibility settings. Requires full scope."#,
+            schema: r##"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"name":{"type":"string","description":"Label name (use \"/\" for nesting, e.g., \"Work/Projects\")"},"messageListVisibility":{"description":"Whether to show label in message list","type":"string","enum":["show","hide"]},"labelListVisibility":{"description":"Whether to show label in label list","type":"string","enum":["labelShow","labelShowIfUnread","labelHide"]},"backgroundColor":{"description":"Background color hex (e.g., \"#16a765\")","type":"string"},"textColor":{"description":"Text color hex (e.g., \"#ffffff\")","type":"string"}},"required":["accountId","name"]}"##,
+        },
+        mcpg.ToolDef {
+            name: "gmail_update_label",
+            description: r#"Update a Gmail label (rename, change color, visibility). System labels cannot be modified. Requires full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"labelId":{"type":"string","description":"The label ID to update"},"name":{"description":"New label name","type":"string"},"messageListVisibility":{"description":"Whether to show label in message list","type":"string","enum":["show","hide"]},"labelListVisibility":{"description":"Whether to show label in label list","type":"string","enum":["labelShow","labelShowIfUnread","labelHide"]},"backgroundColor":{"description":"New background color hex","type":"string"},"textColor":{"description":"New text color hex","type":"string"}},"required":["accountId","labelId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_delete_label",
+            description: r#"Delete a Gmail label. Messages with this label will not be deleted, they will just lose the label. System labels cannot be deleted. Requires full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"labelId":{"type":"string","description":"The label ID to delete"},"confirm":{"description":"Set to true to confirm deletion","type":"boolean"}},"required":["accountId","labelId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_mark_read_unread",
+            description: r#"Mark a Gmail message as read or unread. This is a shortcut for modifying the UNREAD label. Requires full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"messageId":{"type":"string","description":"The message ID to modify"},"markAsRead":{"type":"boolean","description":"true to mark as read, false to mark as unread"}},"required":["accountId","messageId","markAsRead"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_archive",
+            description: r#"Archive a Gmail message by removing it from INBOX. The message remains in All Mail and can still be found via search. Requires full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"messageId":{"type":"string","description":"The message ID to archive"}},"required":["accountId","messageId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_trash",
+            description: r#"Move a Gmail message to Trash. The message will be permanently deleted after 30 days. Requires full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"messageId":{"type":"string","description":"The message ID to trash"}},"required":["accountId","messageId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_untrash",
+            description: r#"Restore a Gmail message from Trash back to the mailbox. Requires full scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"messageId":{"type":"string","description":"The message ID to restore from trash"}},"required":["accountId","messageId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_list_attachments",
+            description: r#"List all attachments in a Gmail message. Returns attachment IDs, filenames, MIME types, and sizes. Requires readonly scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"messageId":{"type":"string","description":"The message ID to list attachments from"}},"required":["accountId","messageId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_get_attachment",
+            description: r#"Download an attachment from a Gmail message and save it to local disk. Use gmail_list_attachments first to get filenames. Returns file path and metadata (no binary data in response). Requires readonly scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"messageId":{"type":"string","description":"The message ID containing the attachment"},"filename":{"type":"string","description":"The attachment filename (from gmail_list_attachments)"},"outputDir":{"type":"string","description":"Local directory path to save the attachment to (will be created if needed)"}},"required":["accountId","messageId","filename","outputDir"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_create_draft_with_attachment",
+            description: r#"Create a draft email with file attachments. Each attachment can provide base64-encoded data directly OR a local file path (the server reads the file from disk). The draft can be reviewed and sent later. Requires compose or full scope. Max 25MB total attachment size."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"to":{"type":"string","description":"Recipient email address(es), comma-separated for multiple"},"subject":{"type":"string","description":"Email subject"},"body":{"type":"string","description":"Email body (plain text, or HTML when bodyFormat=\"html\")"},"attachments":{"type":"array","items":{"type":"object","properties":{"filename":{"type":"string","description":"Filename with extension"},"mimeType":{"type":"string","description":"MIME type (e.g., \"application/pdf\", \"image/png\")"},"data":{"description":"Base64-encoded file data (provide this OR filePath)","type":"string"},"filePath":{"description":"Absolute path to file on disk (provide this OR data). Server reads and base64-encodes the file.","type":"string"}},"required":["filename","mimeType"]},"description":"Array of attachments. Each must have either \"data\" (base64) or \"filePath\" (local path), not both."},"cc":{"description":"CC email address(es)","type":"string"},"bcc":{"description":"BCC email address(es)","type":"string"},"threadId":{"description":"Thread ID to reply in","type":"string"},"inReplyTo":{"description":"Message-ID being replied to","type":"string"},"references":{"description":"References header for threading","type":"string"},"bodyFormat":{"description":"Body content type. \"text\" (default) is correct for almost all cases: the body is sent as multipart/alternative, pairing your text verbatim with a generated HTML version, so line breaks, lists and sign-offs render correctly in web clients without you writing any markup. Use \"html\" only when you are supplying your own HTML markup, in which case the body is sent as-is and you are responsible for escaping it.","type":"string","enum":["text","html"]}},"required":["accountId","to","subject","body","attachments"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_list_filters",
+            description: r#"List all Gmail filters for an account. Filters automatically process incoming messages based on criteria. Requires settings scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"}},"required":["accountId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_create_filter",
+            description: r#"Create a Gmail filter to automatically process incoming messages. Criteria define which messages match; actions define what happens to them. Requires settings scope and confirmation."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"criteria":{"type":"object","properties":{"from":{"description":"Match messages from this sender","type":"string"},"to":{"description":"Match messages to this recipient","type":"string"},"subject":{"description":"Match messages with this subject","type":"string"},"query":{"description":"Match messages matching this Gmail search query","type":"string"},"negatedQuery":{"description":"Exclude messages matching this query","type":"string"},"hasAttachment":{"description":"Match only messages with attachments","type":"boolean"},"excludeChats":{"description":"Exclude chat messages","type":"boolean"},"size":{"description":"Message size threshold in bytes","type":"number"},"sizeComparison":{"description":"Compare size as larger or smaller than threshold","type":"string","enum":["larger","smaller"]}},"description":"Criteria for matching messages"},"action":{"type":"object","properties":{"addLabelIds":{"description":"Label IDs to add to matched messages","type":"array","items":{"type":"string"}},"removeLabelIds":{"description":"Label IDs to remove from matched messages","type":"array","items":{"type":"string"}},"forward":{"description":"Email address to forward matched messages to","type":"string"}},"description":"Actions to perform on matched messages"},"confirm":{"type":"boolean","description":"Must be true to create the filter. This is a safety gate."}},"required":["accountId","criteria","action","confirm"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_delete_filter",
+            description: r#"Delete a Gmail filter by ID. Use gmail_list_filters to see existing filters. Requires settings scope and confirmation."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"filterId":{"type":"string","description":"The filter ID to delete"},"confirm":{"type":"boolean","description":"Must be true to delete the filter. This is a safety gate."}},"required":["accountId","filterId","confirm"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_get_vacation",
+            description: r#"Get the vacation auto-reply settings for an account. Shows whether vacation responder is enabled and its configuration. Requires settings scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"}},"required":["accountId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_set_vacation",
+            description: r#"Configure the vacation auto-reply settings. Can enable or disable the vacation responder. Enabling requires confirmation. Requires settings scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"enableAutoReply":{"type":"boolean","description":"Whether to enable the vacation auto-reply"},"responseSubject":{"description":"Subject line for the auto-reply","type":"string"},"responseBodyPlainText":{"description":"Plain text body of the auto-reply","type":"string"},"responseBodyHtml":{"description":"HTML body of the auto-reply (optional)","type":"string"},"restrictToContacts":{"description":"Only send auto-reply to people in contacts","type":"boolean"},"restrictToDomain":{"description":"Only send auto-reply to people in the same domain","type":"boolean"},"startTime":{"description":"Start time for vacation responder (epoch milliseconds)","type":"number"},"endTime":{"description":"End time for vacation responder (epoch milliseconds)","type":"number"},"confirm":{"description":"Required when enabling vacation responder. Safety gate.","type":"boolean"}},"required":["accountId","enableAutoReply"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "gmail_bulk_save_attachments",
+            description: r#"Download all attachments from one or more Gmail messages to a local directory. Returns a manifest of saved files. Requires readonly scope."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"messageIds":{"type":"array","items":{"type":"string"},"description":"Array of message IDs to download attachments from"},"outputDir":{"type":"string","description":"Local directory path to save attachments to (will be created if needed)"},"filenamePrefix":{"description":"Optional prefix for filenames. If not set, files use their original names with message ID prefix to avoid collisions.","type":"string"}},"required":["accountId","messageIds","outputDir"]}"#,
+        },
+    ]
+}

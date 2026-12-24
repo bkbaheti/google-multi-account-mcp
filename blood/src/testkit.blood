@@ -1,0 +1,64 @@
+/// Helpers shared by tool tests: a config path, seeded accounts and stored tokens.
+namespace mcpg.testkit
+
+/// Points the config at an in-memory path. Call inside
+/// `provide { std.sys.MemFs, std.sys.Env.Test, ... }`.
+pub fn use_memory_config() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/cfg/config.json")
+    std.sys.Env.Test.set("HOME", "/home/tester")
+    std.sys.Env.Test.set("PWD", "/work")
+}
+
+/// Adds an account holding `capabilities`, with a token that expires far in the future.
+/// Its access token is `"token-<id>"`.
+pub fn add_account(id: str, email: str, alias: Option<str>, capabilities: Vec<str>) needs { std.sys.Env, std.sys.Fs, mcpg.Tokens } fails { mcpg.Failure } {
+    let config = mcpg.config.load()?
+    let scopes = mcpg.caps.scopes_for(capabilities)
+    config.accounts.push(mcpg.Account { id: id.clone(), email: email.clone(), alias: alias.clone(), scopes: scopes.clone(), added_at: "2026-01-02T03:04:05.006Z" })
+    mcpg.config.save(config)?
+    mcpg.Tokens.save(id, mcpg.TokenData { access_token: "token-$id", refresh_token: "refresh-$id", expires_at: 4_102_444_800_000, scopes })?
+}
+
+/// The body of a recorded request as text.
+pub fn body_text(request: http.ClientRequest) -> str {
+    match request.body {
+        .Empty => "",
+        .Bytes { data } => std.text.from_utf8_lossy(data),
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+    }
+}
+
+/// A string field of a reply's JSON text, or `""`.
+pub fn field(reply: mcpg.Reply, key: str) -> str { mcpg.j.text(mcpg.j.parse_or_null(reply.text), key) }
+
+/// The `code` of an error reply.
+pub fn code_of(reply: mcpg.Reply) -> str { field(reply, "code") }
+
+/// A reply's JSON text without whitespace, keys in the order they were written.
+pub fn compact(reply: mcpg.Reply) -> str { mcpg.j.compact(mcpg.j.parse_or_null(reply.text)) }
+
+/// The two-space JSON text of compact JSON, as a tool reply prints it.
+pub fn pretty(compact_text: str) -> str { mcpg.j.pretty(mcpg.j.parse_or_null(compact_text)) }
+
+/// The recorded requests as `METHOD url` lines.
+pub fn sent_lines() -> Vec<str> needs { http.ClientStubCtrl } {
+    let out: Vec<str> = []
+    for request in http.ClientStubCtrl.requests() {
+        let method = match request.method {
+            .Get => "GET",
+            .Post => "POST",
+            .Patch => "PATCH",
+            .Delete => "DELETE",
+            .Put => "PUT",
+            _ => "OTHER",
+        }
+        out.push("$method ${request.url}")
+    }
+    out
+}
+
+/// Answers `method` on exactly `path` with `status` and `body`.
+pub fn stub(method: http.Method, path: str, status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(method, http.StubMatch.Exact(path.clone()), status, body)
+}

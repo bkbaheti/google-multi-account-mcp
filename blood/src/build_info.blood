@@ -1,0 +1,7 @@
+/// What `google_version` reports. `build.sh` rewrites this file for the build with the commit and
+/// the build time; the checked-in values are the development fallback.
+namespace mcpg.build
+
+pub const VERSION: str = "0.10.0"
+pub const COMMIT: str = "dev"
+pub const BUILD_DATE: str = ""

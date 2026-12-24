@@ -1,0 +1,52 @@
+/// Account and server tools. Names, descriptions and argument schemas as `tools/list` shows them.
+namespace mcpg.catalog
+
+pub fn google() -> Vec<mcpg.ToolDef> {
+    [
+        mcpg.ToolDef {
+            name: "google_version",
+            description: r#"Get the MCP Google server version, git commit, and build date. Use this to verify which version is running."#,
+            schema: r#"{"type":"object","properties":{}}"#,
+        },
+        mcpg.ToolDef {
+            name: "google_list_accounts",
+            description: r#"List all connected Google accounts"#,
+            schema: r#"{"type":"object","properties":{}}"#,
+        },
+        mcpg.ToolDef {
+            name: "google_add_account",
+            description: r#"Add a new Google account via OAuth. Returns an authorization URL that you must show to the user. The user opens this URL in their browser to authorize. After authorization, use google_check_pending_auth to complete the process."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"capabilities":{"description":"Capabilities to authorize, as service:level strings. Valid values: mail:read, mail:compose, mail:modify, mail:settings, drive:read, drive:appfiles, calendar:read, calendar:write. Note drive:read (read all files) and drive:appfiles (per-file access to files this app created) are independent — grant both for full Drive access. Composes with presets; the combined set is deduplicated.","type":"array","items":{"type":"string"}},"presets":{"description":"Named bundles of capabilities, as a front door onto the same primitives - no preset name is ever stored. Valid values: read-only (mail:read, drive:read, calendar:read), inbox-assistant (mail:modify), scheduler (calendar:read and calendar:write - both, since calendar:write alone cannot list calendars). There is no full-access or Drive-only preset: broad Drive access must be chosen explicitly via capabilities. Composes with capabilities; the combined set is deduplicated.","type":"array","items":{"type":"string"}}},"additionalProperties":{}}"#,
+        },
+        mcpg.ToolDef {
+            name: "google_check_pending_auth",
+            description: r#"Check the status of a pending Google account authorization. Call this after the user has completed the OAuth flow in their browser. Returns the connected account info if successful."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"sessionId":{"type":"string","description":"The session ID returned by google_add_account"}},"required":["sessionId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "google_reauth_account",
+            description: r#"Re-authenticate an existing Google account. Use this when a refresh token is invalidated (e.g., password change, revoked access, expired grant) or when you need to add/change capabilities without losing the account ID, alias, description, or labels. Returns an authorization URL. After the user authorizes, call google_check_pending_auth with the sessionId. If no capabilities are given, the account's current capabilities are reused. Reauth REPLACES the capability set rather than adding to it, so dropping a capability the account currently holds requires confirm: true. Gaining drive:read the account doesn't already hold requires confirm: true too, since it grants read access to every file in the Drive, including everything shared with the user. If a reauth both narrows and widens at once, both are reported together and one confirm: true covers both. The authorized Google account must match the existing email; otherwise the reauth fails."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The account ID, alias, or email of the account to re-authenticate"},"capabilities":{"description":"Capabilities to authorize, as service:level strings. Valid values: mail:read, mail:compose, mail:modify, mail:settings, drive:read, drive:appfiles, calendar:read, calendar:write. Note drive:read (read all files) and drive:appfiles (per-file access to files this app created) are independent — grant both for full Drive access. Omit to reuse the account's current capabilities.","type":"array","items":{"type":"string"}},"confirm":{"description":"Set to true to confirm when the new capabilities would drop existing ones","type":"boolean"}},"required":["accountId"],"additionalProperties":{}}"#,
+        },
+        mcpg.ToolDef {
+            name: "google_remove_account",
+            description: r#"Remove a Google account and revoke its tokens"#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The account ID, alias, or email to remove"}},"required":["accountId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "google_set_account_labels",
+            description: r#"Set labels on a Google account (e.g., personal, work, school)"#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The account ID, alias, or email to update"},"labels":{"type":"array","items":{"type":"string"},"description":"Labels to set on the account"}},"required":["accountId","labels"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "google_set_account_alias",
+            description: r#"Set a friendly alias on a Google account (e.g., "work", "personal"). Once set, you can use the alias instead of the account ID in all tool calls. Set to empty string to remove."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The account ID, existing alias, or email to update"},"alias":{"type":"string","description":"The alias to assign (e.g., \"work\", \"personal\"). Empty string to remove."}},"required":["accountId","alias"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "google_set_account_description",
+            description: r#"Set a human-readable description on a Google account (e.g., "Work - engineering team", "Personal Gmail"). This description appears in google_list_accounts output to help identify accounts. Set to empty string to remove."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The account ID, alias, or email to update"},"description":{"type":"string","description":"Human-readable description (e.g., \"Work - engineering team\"). Empty string to remove."}},"required":["accountId","description"]}"#,
+        },
+    ]
+}

@@ -1,0 +1,33 @@
+namespace mcpg.stores.legacy
+
+priv fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+test "one AES-256 block matches the FIPS-197 example" {
+    let words = expand_key(hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+    assert std.enc.hex_str(encrypt_block(words, hex("00112233445566778899aabbccddeeff"))) == "8ea2b7ca516745bfeafc49904b496089"
+}
+
+test "a 12-byte nonce decrypts the GCM specification's test case 15" {
+    let key = hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    let cipher = hex("522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad")
+    let plain = open(key, hex("cafebabefacedbaddecaf888"), cipher, hex("b094dac5d93471bdec1a502270e3cc6c"))
+    assert std.enc.hex_str(plain ?? []) == "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255"
+}
+
+test "a 60-byte nonce decrypts a vector made with another AES-GCM implementation" {
+    let key = hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    let nonce = hex("9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728c3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39b")
+    let plain = open(key, nonce, hex(VECTOR_CIPHER), hex(VECTOR_TAG))
+    assert std.text.from_utf8(plain ?? [])? == "the quick brown fox jumps over the lazy dog, twice over the lazy dog"
+}
+
+test "a wrong tag, a wrong key length and an empty nonce are refused" {
+    let key = hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    let cipher = hex("522dc1f099567d07")
+    assert open(key, hex("cafebabefacedbaddecaf888"), cipher, hex("00000000000000000000000000000000")) == .None
+    assert open(hex("00"), hex("cafebabefacedbaddecaf888"), cipher, hex("b094dac5d93471bdec1a502270e3cc6c")) == .None
+    assert open(key, [], cipher, hex("b094dac5d93471bdec1a502270e3cc6c")) == .None
+}
+
+priv const VECTOR_CIPHER: str = "f7d4b82a856f3c77392413e4a51c629a0e7a6359d09ffeb3fd34f4048037c1f27b99ef4e74e03436660382f9ac0aee92704e440dfc666c598aa5602619c7357e0288b2ec"
+priv const VECTOR_TAG: str = "386703f838de9a8287b73b5ed6189c28"

@@ -1,0 +1,10 @@
+namespace mcpg
+
+test "an error reply prints code, message and details" {
+    let e = ToolError { code: "ACCOUNT_NOT_FOUND", message: "Account not found: work", details: .Some(mcpg.j.obj([("accountId", mcpg.j.s("work"))])) }
+    let r = e.reply()
+    assert r.is_error
+    assert r.text == "{\n  \"code\": \"ACCOUNT_NOT_FOUND\",\n  \"message\": \"Account not found: work\",\n  \"details\": {\n    \"accountId\": \"work\"\n  }\n}"
+    assert error_reply("AUTH_FAILED", "nope").text == "{\n  \"code\": \"AUTH_FAILED\",\n  \"message\": \"nope\"\n}"
+    assert !ok(mcpg.j.obj([("a", mcpg.j.i(1))])).is_error
+}

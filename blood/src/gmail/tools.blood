@@ -1,0 +1,571 @@
+/// The Gmail tools: each checks the account's capability, calls Gmail, and shapes the reply.
+namespace mcpg.gmail
+
+/// The one list of headers a message reply shows, as `(field, header)` pairs. Every read
+/// tool uses it. `References` is left out on purpose: it repeats every earlier Message-ID,
+/// so showing it per message would grow a thread reply quadratically.
+pub fn header_fields() -> Vec<(str, str)> {
+    [
+        ("from", "From"),
+        ("to", "To"),
+        ("cc", "Cc"),
+        ("bcc", "Bcc"),
+        ("replyTo", "Reply-To"),
+        ("subject", "Subject"),
+        ("date", "Date"),
+        ("messageId", "Message-ID"),
+        ("inReplyTo", "In-Reply-To"),
+    ]
+}
+
+/// Adds each header the message carries to `o` under its field name.
+pub fn push_headers(mut o: std.json.ObjectBuilder, message: std.json.Value) {
+    for pair in header_fields() {
+        if mcpg.gmail.client.header(message, pair.1) is .Some(value) { o.push(pair.0, mcpg.j.s(value)) }
+    }
+}
+
+/// When the caller named headers to fetch, adds the message's raw header list as `headers`.
+priv fn push_raw_headers(mut o: std.json.ObjectBuilder, message: std.json.Value, metadata_headers: Vec<str>) {
+    if metadata_headers.len() == 0 { return }
+    let headers = mcpg.j.arr([])
+    if mcpg.j.get(message, "payload") is .Some(payload) {
+        if mcpg.j.get(payload, "headers") is .Some(found) { headers = found }
+    }
+    o.push("headers", headers)
+}
+
+priv fn success(message: str) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("success", mcpg.j.b(true))
+    o.push("message", mcpg.j.s(message))
+    o
+}
+
+priv fn refuse(operation: str, hint: str) -> mcpg.Reply {
+    mcpg.errors.confirmation_required(operation, .Some(hint.clone())).reply()
+}
+
+priv fn invalid(message: str) -> mcpg.Reply { mcpg.errors.validation(message, .None).reply() }
+
+/// A message as `gmail_get_message` shows it: ids, labels, snippet, headers and text body.
+priv fn message_view(message: std.json.Value, metadata_headers: Vec<str>) -> std.json.Value {
+    let o = std.json.object()
+    mcpg.j.copy_field(mut o, "id", message, "id")
+    mcpg.j.copy_field(mut o, "threadId", message, "threadId")
+    mcpg.j.copy_field(mut o, "labelIds", message, "labelIds")
+    mcpg.j.copy_field(mut o, "snippet", message, "snippet")
+    push_headers(mut o, message)
+    push_raw_headers(mut o, message, metadata_headers)
+    if mcpg.gmail.client.text_body(message) is .Some(body) { o.push("body", mcpg.j.s(body)) }
+    o.finish()
+}
+
+/// `{ id, messageId?, threadId? }` for a draft.
+priv fn draft_view(draft: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    mcpg.j.copy_field(mut o, "id", draft, "id")
+    if mcpg.j.get(draft, "message") is .Some(message) {
+        mcpg.j.copy_field(mut o, "messageId", message, "id")
+        mcpg.j.copy_field(mut o, "threadId", message, "threadId")
+    }
+    o.finish()
+}
+
+/// `{ id, threadId, labelIds? }` for a message.
+priv fn ids_view(message: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    mcpg.j.copy_field(mut o, "id", message, "id")
+    mcpg.j.copy_field(mut o, "threadId", message, "threadId")
+    mcpg.j.copy_field(mut o, "labelIds", message, "labelIds")
+    o.finish()
+}
+
+priv fn mime_options(args: std.json.Value) -> mcpg.gmail.mime.Options {
+    let format = mcpg.j.text(args, "bodyFormat")
+    mcpg.gmail.mime.Options {
+        to: mcpg.j.text(args, "to"),
+        subject: mcpg.j.text(args, "subject"),
+        body: mcpg.j.text(args, "body"),
+        cc: mcpg.j.text(args, "cc"),
+        bcc: mcpg.j.text(args, "bcc"),
+        in_reply_to: mcpg.j.text(args, "inReplyTo"),
+        references: mcpg.j.text(args, "references"),
+        body_format: if format == "" { "text" } else { format },
+    }
+}
+
+priv fn search_messages(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let search = mcpg.gmail.client.Search { query: mcpg.j.text(args, "query"), page_token: mcpg.j.text(args, "pageToken") }
+    if mcpg.j.get(args, "maxResults") is .Some(max) { search.max_results = mcpg.text.js_number(max) }
+    mcpg.ok(mcpg.gmail.client.search(mcpg.auth.access_token(account_ref)?, search)?)
+}
+
+priv fn format_of(args: std.json.Value) -> str {
+    let format = mcpg.j.text(args, "format")
+    if format == "" { "full" } else { format }
+}
+
+priv fn get_message(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let wanted = mcpg.j.texts(args, "metadataHeaders")
+    let message = mcpg.gmail.client.get_message(mcpg.auth.access_token(account_ref)?, mcpg.j.text(args, "messageId"), format_of(args), wanted)?
+    mcpg.ok(message_view(message, wanted))
+}
+
+/// At most this many messages are fetched by one batch call.
+priv const MAX_BATCH_GET: u64 = 50
+
+priv fn get_messages_batch(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } {
+    let wanted = mcpg.j.texts(args, "metadataHeaders")
+    let format = format_of(args)
+    let token = ""
+    let messages: Vec<std.json.Value> = []
+    let succeeded: u64 = 0
+    for id in mcpg.j.texts(args, "messageIds") {
+        if messages.len() >= MAX_BATCH_GET { break }
+        let outcome = try {
+            if token == "" { token = mcpg.auth.access_token(account_ref)? }
+            mcpg.gmail.client.get_message(token, id, format, wanted)?
+        }
+        match outcome {
+            .Ok(message) => {
+                succeeded += 1
+                messages.push(mcpg.j.obj([("id", mcpg.j.s(id)), ("success", mcpg.j.b(true)), ("message", message_view(message, wanted))]))
+            },
+            .Err(failure) => messages.push(mcpg.j.obj([("id", mcpg.j.s(id)), ("success", mcpg.j.b(false)), ("error", mcpg.j.s(failure.message))])),
+        }
+    }
+    mcpg.ok(mcpg.j.obj([
+        ("total", mcpg.j.u(messages.len())),
+        ("successCount", mcpg.j.u(succeeded)),
+        ("failCount", mcpg.j.u(messages.len() - succeeded)),
+        ("messages", mcpg.j.arr(messages)),
+    ]))
+}
+
+priv fn get_thread(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let wanted = mcpg.j.texts(args, "metadataHeaders")
+    let thread = mcpg.gmail.client.get_thread(mcpg.auth.access_token(account_ref)?, mcpg.j.text(args, "threadId"), format_of(args), wanted)?
+    let o = std.json.object()
+    mcpg.j.copy_field(mut o, "id", thread, "id")
+    if mcpg.j.get(thread, "messages") is .Some(list) {
+        let messages: Vec<std.json.Value> = []
+        for message in mcpg.j.items(list) {
+            let m = std.json.object()
+            mcpg.j.copy_field(mut m, "id", message, "id")
+            push_headers(mut m, message)
+            push_raw_headers(mut m, message, wanted)
+            mcpg.j.copy_field(mut m, "snippet", message, "snippet")
+            if mcpg.gmail.client.text_body(message) is .Some(body) { m.push("body", mcpg.j.s(body)) }
+            messages.push(m.finish())
+        }
+        o.push("messages", mcpg.j.arr(messages))
+    }
+    mcpg.ok(o.finish())
+}
+
+priv fn create_draft(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let token = mcpg.auth.access_token(account_ref)?
+    let draft = mcpg.gmail.client.create_draft(token, mcpg.gmail.mime.draft_body(mime_options(args), mcpg.j.text(args, "threadId")))?
+    let o = success("Draft created successfully")
+    o.push("draft", draft_view(draft))
+    mcpg.ok(o.finish())
+}
+
+priv fn update_draft(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let token = mcpg.auth.access_token(account_ref)?
+    let draft = mcpg.gmail.client.update_draft(token, mcpg.j.text(args, "draftId"), mcpg.gmail.mime.draft_body(mime_options(args), mcpg.j.text(args, "threadId")))?
+    let o = success("Draft updated successfully")
+    o.push("draft", draft_view(draft))
+    mcpg.ok(o.finish())
+}
+
+priv fn get_draft(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let draft = mcpg.gmail.client.get_draft(mcpg.auth.access_token(account_ref)?, mcpg.j.text(args, "draftId"))?
+    let message = mcpg.j.get(draft, "message") ?? std.json.object().finish()
+    let m = std.json.object()
+    mcpg.j.copy_field(mut m, "id", message, "id")
+    mcpg.j.copy_field(mut m, "threadId", message, "threadId")
+    mcpg.j.copy_field(mut m, "labelIds", message, "labelIds")
+    mcpg.j.copy_field(mut m, "snippet", message, "snippet")
+    push_headers(mut m, message)
+    if mcpg.j.get(message, "payload") is .Some(payload) {
+        if mcpg.j.get(payload, "body") is .Some(body) {
+            if mcpg.j.filled(body, "data") is .Some(data) { m.push("body", mcpg.j.s(mcpg.gmail.client.decode_body(data))) }
+        }
+    }
+    let o = std.json.object()
+    mcpg.j.copy_field(mut o, "id", draft, "id")
+    o.push("message", m.finish())
+    mcpg.ok(o.finish())
+}
+
+priv fn send_draft(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    if !mcpg.j.flag(args, "confirm") {
+        return refuse("send this email", "Review the draft using gmail_get_draft first, then call gmail_send_draft with confirm: true")
+    }
+    let sent = mcpg.gmail.client.send_draft(mcpg.auth.access_token(account_ref)?, mcpg.j.text(args, "draftId"))?
+    let o = success("Email sent successfully")
+    o.push("sentMessage", ids_view(sent))
+    mcpg.ok(o.finish())
+}
+
+priv fn delete_draft(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    mcpg.gmail.client.delete_draft(mcpg.auth.access_token(account_ref)?, mcpg.j.text(args, "draftId"))?
+    mcpg.ok(success("Draft deleted successfully").finish())
+}
+
+/// Creates the reply as a draft in the thread. It is sent only when `sendImmediately` and
+/// `confirm` are both true; without `confirm` the draft stays and the refusal names it.
+priv fn reply_in_thread(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let token = mcpg.auth.access_token(account_ref)?
+    let draft = mcpg.gmail.client.create_draft(token, mcpg.gmail.mime.draft_body(mime_options(args), mcpg.j.text(args, "threadId")))?
+    if !mcpg.j.flag(args, "sendImmediately") {
+        let o = success("Reply draft created")
+        o.push("draft", draft_view(draft))
+        return mcpg.ok(o.finish())
+    }
+    if !mcpg.j.flag(args, "confirm") {
+        let refusal = mcpg.errors.confirmation_required("send immediately", .Some("Draft was created but not sent. Use gmail_send_draft with confirm: true to send it."))
+        let details = std.json.object()
+        if refusal.details is .Some(given) {
+            for key in mcpg.j.keys(given) { mcpg.j.copy_field(mut details, key, given, key) }
+        }
+        details.push("draft", draft_view(draft))
+        return mcpg.ToolError { code: refusal.code.clone(), message: refusal.message.clone(), details: .Some(details.finish()) }.reply()
+    }
+    let sent = mcpg.gmail.client.send_draft(token, mcpg.j.text(draft, "id"))?
+    let o = success("Reply sent successfully")
+    o.push("sentMessage", ids_view(sent))
+    mcpg.ok(o.finish())
+}
+
+priv fn list_labels(account_ref: str) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let labels = mcpg.gmail.client.list_labels(mcpg.auth.access_token(account_ref)?)?
+    mcpg.ok(mcpg.j.obj([("labels", mcpg.j.arr(labels)), ("count", mcpg.j.u(labels.len()))]))
+}
+
+priv fn modified(message: str, updated: std.json.Value) -> mcpg.Reply {
+    let o = success(message)
+    o.push("updatedMessage", ids_view(updated))
+    mcpg.ok(o.finish())
+}
+
+priv fn modify_labels(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let updated = mcpg.gmail.client.modify_labels(mcpg.auth.access_token(account_ref)?, mcpg.j.text(args, "messageId"), mcpg.j.texts(args, "addLabelIds"), mcpg.j.texts(args, "removeLabelIds"))?
+    modified("Labels modified successfully", updated)
+}
+
+priv fn batch_modify_labels(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let ids = mcpg.j.texts(args, "messageIds")
+    let count = ids.len()
+    if count > 100 && !mcpg.j.flag(args, "confirm") {
+        return mcpg.ok(mcpg.j.obj([
+            ("success", mcpg.j.b(false)),
+            ("requiresConfirmation", mcpg.j.b(true)),
+            ("message", mcpg.j.s("This operation will modify $count messages. Set confirm: true to proceed.")),
+            ("affectedCount", mcpg.j.u(count)),
+        ]))
+    }
+    mcpg.gmail.client.batch_modify_labels(mcpg.auth.access_token(account_ref)?, ids, mcpg.j.texts(args, "addLabelIds"), mcpg.j.texts(args, "removeLabelIds"))?
+    let affected = std.num.min(count, mcpg.gmail.client.MAX_BATCH_MODIFY)
+    let o = success("Labels modified on $affected messages")
+    o.push("affectedCount", mcpg.j.u(affected))
+    mcpg.ok(o.finish())
+}
+
+priv fn label_reply(message: str, label: std.json.Value) -> mcpg.Reply {
+    let o = success(message)
+    o.push("label", mcpg.j.pick(label, ["id", "name", "type"]))
+    mcpg.ok(o.finish())
+}
+
+priv fn create_label(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let body = std.json.object()
+    body.push("name", mcpg.j.s(mcpg.j.text(args, "name")))
+    for key in ["messageListVisibility", "labelListVisibility"] {
+        if mcpg.j.text(args, key) != "" { body.push(key, mcpg.j.s(mcpg.j.text(args, key))) }
+    }
+    if mcpg.j.text(args, "backgroundColor") != "" || mcpg.j.text(args, "textColor") != "" {
+        let color = std.json.object()
+        for key in ["backgroundColor", "textColor"] {
+            if mcpg.j.text(args, key) != "" { color.push(key, mcpg.j.s(mcpg.j.text(args, key))) }
+        }
+        body.push("color", color.finish())
+    }
+    label_reply("Label created successfully", mcpg.gmail.client.create_label(mcpg.auth.access_token(account_ref)?, body.finish())?)
+}
+
+priv fn update_label(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let body = std.json.object()
+    for key in ["name", "messageListVisibility", "labelListVisibility"] { mcpg.j.copy_field(mut body, key, args, key) }
+    if mcpg.j.has(args, "backgroundColor") || mcpg.j.has(args, "textColor") {
+        body.push("color", mcpg.j.pick(args, ["backgroundColor", "textColor"]))
+    }
+    label_reply("Label updated successfully", mcpg.gmail.client.update_label(mcpg.auth.access_token(account_ref)?, mcpg.j.text(args, "labelId"), body.finish())?)
+}
+
+priv fn delete_label(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let label_id = mcpg.j.text(args, "labelId")
+    if !mcpg.j.flag(args, "confirm") {
+        return mcpg.ok(mcpg.j.obj([
+            ("success", mcpg.j.b(false)),
+            ("requiresConfirmation", mcpg.j.b(true)),
+            ("message", mcpg.j.s("Label deletion is permanent. Set confirm: true to proceed.")),
+            ("labelId", mcpg.j.s(label_id)),
+        ]))
+    }
+    mcpg.gmail.client.delete_label(mcpg.auth.access_token(account_ref)?, label_id)?
+    let o = success("Label deleted successfully")
+    o.push("deletedLabelId", mcpg.j.s(label_id))
+    mcpg.ok(o.finish())
+}
+
+priv fn mark_read_unread(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let read = mcpg.j.flag(args, "markAsRead")
+    let add: Vec<str> = if read { [] } else { ["UNREAD"] }
+    let remove: Vec<str> = if read { ["UNREAD"] } else { [] }
+    let updated = mcpg.gmail.client.modify_labels(mcpg.auth.access_token(account_ref)?, mcpg.j.text(args, "messageId"), add, remove)?
+    modified(if read { "Message marked as read" } else { "Message marked as unread" }, updated)
+}
+
+priv fn archive(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let updated = mcpg.gmail.client.modify_labels(mcpg.auth.access_token(account_ref)?, mcpg.j.text(args, "messageId"), [], ["INBOX"])?
+    modified("Message archived (removed from INBOX)", updated)
+}
+
+priv fn trash(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    modified("Message moved to Trash", mcpg.gmail.client.trash(mcpg.auth.access_token(account_ref)?, mcpg.j.text(args, "messageId"))?)
+}
+
+priv fn untrash(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    modified("Message restored from Trash", mcpg.gmail.client.untrash(mcpg.auth.access_token(account_ref)?, mcpg.j.text(args, "messageId"))?)
+}
+
+priv fn list_attachments(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let found = mcpg.gmail.client.list_attachments(mcpg.auth.access_token(account_ref)?, mcpg.j.text(args, "messageId"))?
+    let items: Vec<std.json.Value> = []
+    for a in found { items.push(a.to_value()) }
+    mcpg.ok(mcpg.j.obj([("attachments", mcpg.j.arr(items)), ("count", mcpg.j.u(found.len()))]))
+}
+
+priv fn ensure_dir(dir: str) needs { std.sys.Fs } fails { mcpg.Failure } {
+    let there = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !there && !mcpg.files.make_dirs(dir) { fail mcpg.Failure { message: "Could not create directory: $dir" } }
+}
+
+priv fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { mcpg.Failure } {
+    if !mcpg.files.write(path, bytes) { fail mcpg.Failure { message: "Could not write file: $path" } }
+}
+
+priv fn get_attachment(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let output_dir = mcpg.j.text(args, "outputDir")
+    let wanted = mcpg.j.text(args, "filename")
+    let message_id = mcpg.j.text(args, "messageId")
+    if output_dir.contains("..") { return invalid("Output directory must not contain \"..\" path segments") }
+    ensure_dir(output_dir)?
+    let token = mcpg.auth.access_token(account_ref)?
+    let found = mcpg.gmail.client.list_attachments(token, message_id)?
+    let names: Vec<str> = []
+    for a in found {
+        if a.filename == wanted {
+            let bytes = mcpg.gmail.client.attachment_bytes(token, message_id, a.attachment_id)?
+            let name = mcpg.files.safe_name(wanted)
+            let path = mcpg.files.join(output_dir, name)
+            let size = bytes.len()
+            write_file(path, bytes)?
+            return mcpg.ok(mcpg.j.obj([
+                ("filename", mcpg.j.s(name)),
+                ("path", mcpg.j.s(path)),
+                ("mimeType", mcpg.j.s(a.mime_type)),
+                ("size", mcpg.j.u(size)),
+            ]))
+        }
+        names.push(a.filename.clone())
+    }
+    invalid("Attachment \"$wanted\" not found. Available: ${std.text.join(names, ", ")}")
+}
+
+priv fn create_draft_with_attachment(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let options = mime_options(args)
+    for given in mcpg.j.items(mcpg.j.get(args, "attachments") ?? mcpg.j.arr([])) {
+        let filename = mcpg.j.text(given, "filename")
+        let data = mcpg.j.text(given, "data")
+        let file_path = mcpg.j.text(given, "filePath")
+        if data != "" && file_path != "" { return invalid("Attachment \"$filename\": provide either \"data\" or \"filePath\", not both") }
+        if data == "" && file_path == "" { return invalid("Attachment \"$filename\": must provide either \"data\" or \"filePath\"") }
+        if file_path != "" {
+            match mcpg.files.read(file_path, mcpg.files.GMAIL_MAX_ATTACHMENT_BYTES) {
+                .Ok(bytes) => data = mcpg.files.base64(bytes),
+                .Err(reason) => return invalid(reason),
+            }
+        }
+        options.attachments.push(mcpg.gmail.mime.Attachment { filename, mime_type: mcpg.j.text(given, "mimeType"), data })
+    }
+    let count = options.attachments.len()
+    let token = mcpg.auth.access_token(account_ref)?
+    let draft = mcpg.gmail.client.create_draft(token, mcpg.gmail.mime.draft_body(options, mcpg.j.text(args, "threadId")))?
+    let o = success("Draft created with $count attachment(s)")
+    o.push("draft", draft_view(draft))
+    mcpg.ok(o.finish())
+}
+
+priv fn list_filters(account_ref: str) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let filters = mcpg.gmail.client.list_filters(mcpg.auth.access_token(account_ref)?)?
+    mcpg.ok(mcpg.j.obj([("filters", mcpg.j.arr(filters)), ("count", mcpg.j.u(filters.len()))]))
+}
+
+priv fn create_filter(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    if !mcpg.j.flag(args, "confirm") {
+        return refuse("create this filter", "Filters automatically process all matching incoming messages. Set confirm: true to proceed.")
+    }
+    let empty = std.json.object().finish()
+    let filter = mcpg.gmail.client.create_filter(mcpg.auth.access_token(account_ref)?, mcpg.j.get(args, "criteria") ?? empty, mcpg.j.get(args, "action") ?? empty)?
+    let o = success("Filter created successfully")
+    o.push("filter", filter)
+    mcpg.ok(o.finish())
+}
+
+priv fn delete_filter(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    if !mcpg.j.flag(args, "confirm") { return refuse("delete this filter", "Filter deletion is permanent. Set confirm: true to proceed.") }
+    let filter_id = mcpg.j.text(args, "filterId")
+    mcpg.gmail.client.delete_filter(mcpg.auth.access_token(account_ref)?, filter_id)?
+    let o = success("Filter deleted successfully")
+    o.push("deletedFilterId", mcpg.j.s(filter_id))
+    mcpg.ok(o.finish())
+}
+
+priv fn get_vacation(account_ref: str) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    mcpg.ok(mcpg.j.obj([("vacation", mcpg.gmail.client.get_vacation(mcpg.auth.access_token(account_ref)?)?)]))
+}
+
+priv fn set_vacation(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let enable = mcpg.j.flag(args, "enableAutoReply")
+    if enable && !mcpg.j.flag(args, "confirm") {
+        return refuse("enable vacation responder", "This will automatically reply to incoming emails. Set confirm: true to proceed.")
+    }
+    let vacation = mcpg.gmail.client.set_vacation(mcpg.auth.access_token(account_ref)?, args)?
+    let o = success(if enable { "Vacation responder enabled" } else { "Vacation responder disabled" })
+    o.push("vacation", vacation)
+    mcpg.ok(o.finish())
+}
+
+/// The first eight characters of a message id, used as a filename prefix.
+priv fn short_id(message_id: str) -> str {
+    if message_id.len() <= 8 { return message_id.clone() }
+    message_id[0..message_id.floor_char_boundary(8)].clone()
+}
+
+/// At most this many messages are handled by one bulk download.
+priv const MAX_BULK_MESSAGES: u64 = 50
+
+/// Saves every attachment of each message under `outputDir`. One message or attachment
+/// failing is recorded in `errors` and the rest still download.
+priv fn bulk_save_attachments(account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let message_ids = mcpg.j.texts(args, "messageIds")
+    if message_ids.len() == 0 { return invalid("messageIds must contain at least one message ID") }
+    if message_ids.len() > MAX_BULK_MESSAGES { return invalid("Maximum 50 messages per bulk download") }
+    let output_dir = mcpg.j.text(args, "outputDir")
+    if output_dir.contains("..") { return invalid("Output directory must not contain \"..\" path segments") }
+    ensure_dir(output_dir)?
+
+    let token = ""
+    let saved: Vec<std.json.Value> = []
+    let errors: Vec<std.json.Value> = []
+    for message_id in message_ids {
+        let listed = try {
+            if token == "" { token = mcpg.auth.access_token(account_ref)? }
+            mcpg.gmail.client.list_attachments(token, message_id)?
+        }
+        match listed {
+            .Err(failure) => errors.push(mcpg.j.obj([("messageId", mcpg.j.s(message_id)), ("error", mcpg.j.s("Failed to list attachments: ${failure.message}"))])),
+            .Ok(found) => {
+                for a in found {
+                    let prefix = mcpg.j.get_str(args, "filenamePrefix") ?? short_id(message_id)
+                    let filename = "${prefix}_${mcpg.files.safe_name(a.filename)}"
+                    let path = mcpg.files.join(output_dir, filename)
+                    let written = try {
+                        write_file(path, mcpg.gmail.client.attachment_bytes(token, message_id, a.attachment_id)?)?
+                    }
+                    match written {
+                        .Ok(_) => saved.push(mcpg.j.obj([
+                            ("messageId", mcpg.j.s(message_id)),
+                            ("filename", mcpg.j.s(filename)),
+                            ("path", mcpg.j.s(path)),
+                            ("mimeType", mcpg.j.s(a.mime_type)),
+                            ("size", a.size.clone()),
+                        ])),
+                        .Err(failure) => errors.push(mcpg.j.obj([("messageId", mcpg.j.s(message_id)), ("error", mcpg.j.s("Failed to download ${a.filename}: ${failure.message}"))])),
+                    }
+                }
+            },
+        }
+    }
+    let o = std.json.object()
+    o.push("savedFiles", mcpg.j.arr(saved))
+    o.push("totalFiles", mcpg.j.u(saved.len()))
+    o.push("outputDir", mcpg.j.s(output_dir))
+    if errors.len() > 0 { o.push("errors", mcpg.j.arr(errors)) }
+    mcpg.ok(o.finish())
+}
+
+/// The capability gate of each Gmail tool. `None` when `name` is not a Gmail tool.
+pub fn gate_of(name: str) -> Option<mcpg.caps.Gate> {
+    match name {
+        "gmail_search_messages" | "gmail_get_message" | "gmail_get_messages_batch" | "gmail_get_thread" | "gmail_list_attachments" | "gmail_get_attachment" | "gmail_bulk_save_attachments" => .Some(mcpg.caps.gate("mail:read")),
+        "gmail_create_draft" | "gmail_update_draft" | "gmail_get_draft" | "gmail_send_draft" | "gmail_delete_draft" | "gmail_reply_in_thread" | "gmail_create_draft_with_attachment" => .Some(mcpg.caps.gate("mail:compose")),
+        "gmail_list_labels" => .Some(mcpg.caps.gate_any(["mail:read", "mail:modify"], "mail:read")),
+        "gmail_modify_labels" | "gmail_batch_modify_labels" | "gmail_create_label" | "gmail_update_label" | "gmail_delete_label" | "gmail_mark_read_unread" | "gmail_archive" | "gmail_trash" | "gmail_untrash" => .Some(mcpg.caps.gate("mail:modify")),
+        "gmail_list_filters" | "gmail_create_filter" | "gmail_delete_filter" | "gmail_get_vacation" | "gmail_set_vacation" => .Some(mcpg.caps.gate("mail:settings")),
+        _ => .None,
+    }
+}
+
+priv fn run(name: str, account_ref: str, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    match name {
+        "gmail_search_messages" => search_messages(account_ref, args)?,
+        "gmail_get_message" => get_message(account_ref, args)?,
+        "gmail_get_messages_batch" => get_messages_batch(account_ref, args),
+        "gmail_get_thread" => get_thread(account_ref, args)?,
+        "gmail_create_draft" => create_draft(account_ref, args)?,
+        "gmail_update_draft" => update_draft(account_ref, args)?,
+        "gmail_get_draft" => get_draft(account_ref, args)?,
+        "gmail_send_draft" => send_draft(account_ref, args)?,
+        "gmail_delete_draft" => delete_draft(account_ref, args)?,
+        "gmail_reply_in_thread" => reply_in_thread(account_ref, args)?,
+        "gmail_list_labels" => list_labels(account_ref)?,
+        "gmail_modify_labels" => modify_labels(account_ref, args)?,
+        "gmail_batch_modify_labels" => batch_modify_labels(account_ref, args)?,
+        "gmail_create_label" => create_label(account_ref, args)?,
+        "gmail_update_label" => update_label(account_ref, args)?,
+        "gmail_delete_label" => delete_label(account_ref, args)?,
+        "gmail_mark_read_unread" => mark_read_unread(account_ref, args)?,
+        "gmail_archive" => archive(account_ref, args)?,
+        "gmail_trash" => trash(account_ref, args)?,
+        "gmail_untrash" => untrash(account_ref, args)?,
+        "gmail_list_attachments" => list_attachments(account_ref, args)?,
+        "gmail_get_attachment" => get_attachment(account_ref, args)?,
+        "gmail_create_draft_with_attachment" => create_draft_with_attachment(account_ref, args)?,
+        "gmail_list_filters" => list_filters(account_ref)?,
+        "gmail_create_filter" => create_filter(account_ref, args)?,
+        "gmail_delete_filter" => delete_filter(account_ref, args)?,
+        "gmail_get_vacation" => get_vacation(account_ref)?,
+        "gmail_set_vacation" => set_vacation(account_ref, args)?,
+        "gmail_bulk_save_attachments" => bulk_save_attachments(account_ref, args)?,
+        _ => fail mcpg.Failure { message: "Tool $name not found" },
+    }
+}
+
+/// Runs one Gmail tool. `None` when `name` is not a Gmail tool.
+pub fn call(name: str, args: std.json.Value) -> Option<mcpg.Reply> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } {
+    let .Some(gate) = gate_of(name) else { return .None }
+    let account_ref = mcpg.j.text(args, "accountId")
+    let refused: Option<mcpg.Reply> = try { let _ = mcpg.accounts.require(account_ref, gate)?; .None } catch {
+        mcpg.Failure { message, .. } => .Some(mcpg.Reply { text: message, is_error: true }),
+        e => .Some(e.reply()),
+    }
+    if refused is .Some(reply) { return .Some(reply) }
+    .Some(try { run(name, account_ref, args)? } catch {
+        mcpg.Failure { message, .. } => mcpg.errors.from_message(message).reply(),
+    })
+}

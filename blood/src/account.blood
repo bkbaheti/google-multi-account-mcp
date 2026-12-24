@@ -1,0 +1,14 @@
+/// A connected Google account as the config file stores it.
+namespace mcpg
+
+@derive(Eq, Show)
+pub struct Account {
+    pub id: str
+    pub email: str
+    pub alias: Option<str> = .None
+    pub description: Option<str> = .None
+    pub labels: Vec<str> = []
+    pub scopes: Vec<str> = []
+    pub added_at: str = ""
+    pub last_used_at: Option<str> = .None
+}

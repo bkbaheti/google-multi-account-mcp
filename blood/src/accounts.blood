@@ -1,0 +1,174 @@
+/// The account store: every read and write goes through the config file, so two server
+/// processes sharing one config see each other's changes.
+namespace mcpg.accounts
+
+pub fn list() -> Vec<mcpg.Account> needs { std.sys.Env, std.sys.Fs } fails { mcpg.Failure } {
+    mcpg.config.load()?.accounts
+}
+
+/// Finds an account by ID, then alias (ignoring case), then email.
+pub fn resolve_in(accounts: Vec<mcpg.Account>, id_or_alias: str) -> Option<mcpg.Account> {
+    for a in accounts {
+        if a.id == id_or_alias { return .Some(a.clone()) }
+    }
+    let wanted = mcpg.text.lower(id_or_alias)
+    for a in accounts {
+        if a.alias is .Some(alias) {
+            if mcpg.text.lower(alias) == wanted { return .Some(a.clone()) }
+        }
+    }
+    for a in accounts {
+        if a.email == id_or_alias { return .Some(a.clone()) }
+    }
+    .None
+}
+
+pub fn resolve(id_or_alias: str) -> Option<mcpg.Account> needs { std.sys.Env, std.sys.Fs } fails { mcpg.Failure } {
+    resolve_in(list()?, id_or_alias)
+}
+
+/// The current time as JavaScript's `toISOString` prints it: UTC with milliseconds.
+pub fn now_iso() -> str needs { std.sys.Clock } { mcpg.text.iso_ms(std.sys.Clock.wall().ns) }
+
+/// What `set_alias` found.
+@derive(Eq, Show)
+pub enum AliasOutcome {
+    Saved
+    NotFound
+    TakenBy { account_id: str }
+}
+
+/// Sets or clears (`None`) an alias. An alias is unique across accounts, ignoring case.
+pub fn set_alias(account_id: str, alias: Option<str>) -> AliasOutcome needs { std.sys.Env, std.sys.Fs } fails { mcpg.Failure } {
+    let config = mcpg.config.load()?
+    let found = false
+    for a in config.accounts {
+        if a.id == account_id { found = true }
+    }
+    if !found { return .NotFound }
+    if alias is .Some(wanted) {
+        let lowered = mcpg.text.lower(wanted)
+        for a in config.accounts {
+            if a.id != account_id {
+                if a.alias is .Some(existing) {
+                    if mcpg.text.lower(existing) == lowered { return .TakenBy(a.id.clone()) }
+                }
+            }
+        }
+    }
+    for a in mut config.accounts {
+        if a.id == account_id { a.alias = alias.clone() }
+    }
+    mcpg.config.save(config)?
+    .Saved
+}
+
+/// Sets or clears (`None`) a description. `false` when the account is unknown.
+pub fn set_description(account_id: str, description: Option<str>) -> bool needs { std.sys.Env, std.sys.Fs } fails { mcpg.Failure } {
+    let config = mcpg.config.load()?
+    let found = false
+    for a in mut config.accounts {
+        if a.id == account_id {
+            a.description = description.clone()
+            found = true
+        }
+    }
+    if found { mcpg.config.save(config)? }
+    found
+}
+
+pub fn set_labels(account_id: str, labels: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs } fails { mcpg.Failure } {
+    let config = mcpg.config.load()?
+    let found = false
+    for a in mut config.accounts {
+        if a.id == account_id {
+            a.labels = labels.clone()
+            found = true
+        }
+    }
+    if found { mcpg.config.save(config)? }
+    found
+}
+
+/// Stamps the account as used now. An unknown account is left alone.
+pub fn touch(account_id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { mcpg.Failure } {
+    let config = mcpg.config.load()?
+    let found = false
+    for a in mut config.accounts {
+        if a.id == account_id {
+            a.last_used_at = .Some(now_iso())
+            found = true
+        }
+    }
+    if found { mcpg.config.save(config)? }
+}
+
+/// Drops the account record. `false` when it was not there.
+pub fn forget(account_id: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { mcpg.Failure } {
+    let config = mcpg.config.load()?
+    let kept: Vec<mcpg.Account> = []
+    for a in config.accounts {
+        if a.id != account_id { kept.push(a.clone()) }
+    }
+    if kept.len() == config.accounts.len() { return false }
+    mcpg.config.save(mcpg.config.Config { accounts: kept, oauth_client_id: config.oauth_client_id.clone(), oauth_client_secret: config.oauth_client_secret.clone() })?
+    true
+}
+
+/// Records a finished authorization. A known account keeps its alias, description, labels and
+/// `addedAt` and gets the new scopes; an unknown one is added.
+pub fn record_authorized(account_id: str, email: str, scopes: Vec<str>) -> mcpg.Account needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { mcpg.Failure } {
+    let config = mcpg.config.load()?
+    let now = now_iso()
+    for a in mut config.accounts {
+        if a.id == account_id {
+            a.scopes = scopes.clone()
+            a.last_used_at = .Some(now.clone())
+            let updated = a.clone()
+            mcpg.config.save(config)?
+            return updated
+        }
+    }
+    let account = mcpg.Account { id: account_id.clone(), email: email.clone(), scopes: scopes.clone(), added_at: now }
+    config.accounts.push(account.clone())
+    mcpg.config.save(config)?
+    account
+}
+
+/// The account's capabilities grouped by service: `{ "mail": ["read"], "drive": ["read"] }`.
+pub fn capability_view(scopes: Vec<str>) -> std.json.Value {
+    let services: Vec<str> = []
+    for capability in mcpg.caps.capabilities_of(scopes) {
+        let service = capability.split(":")[0].clone()
+        if !services.contains(service) { services.push(service) }
+    }
+    let view = std.json.object()
+    for service in services {
+        let levels: Vec<str> = []
+        for capability in mcpg.caps.capabilities_of(scopes) {
+            let parts = capability.split(":")
+            if parts[0] == service { levels.push(parts[1].clone()) }
+        }
+        view.push(service, mcpg.j.strs(levels))
+    }
+    view.finish()
+}
+
+/// Every account in `accounts` but the one with `account_id`.
+pub fn others_in(accounts: Vec<mcpg.Account>, account_id: str) -> Vec<mcpg.Account> {
+    let out: Vec<mcpg.Account> = []
+    for a in accounts {
+        if a.id != account_id { out.push(a.clone()) }
+    }
+    out
+}
+
+/// The account behind `account_ref`, provided it holds a capability the gate accepts.
+pub fn require(account_ref: str, gate: mcpg.caps.Gate) -> mcpg.Account needs { std.sys.Env, std.sys.Fs } fails { mcpg.ToolError, mcpg.Failure } {
+    let accounts = list()?
+    let .Some(account) = resolve_in(accounts, account_ref) else { fail mcpg.errors.account_not_found(account_ref) }
+    if !mcpg.caps.has_any(account.scopes, gate.accept) {
+        fail mcpg.errors.capability_gate(account_ref, gate, account.scopes, others_in(accounts, account.id))
+    }
+    account
+}

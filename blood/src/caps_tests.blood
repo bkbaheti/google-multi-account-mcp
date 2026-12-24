@@ -1,0 +1,58 @@
+namespace mcpg.caps
+
+test "scopes always include the email scope and never repeat" {
+    assert scopes_for([]) == [USERINFO_EMAIL_SCOPE]
+    assert scopes_for(["mail:modify", "mail:modify"]) == [USERINFO_EMAIL_SCOPE, "https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.labels"]
+}
+
+test "gmail.modify alone is not mail:modify: the labels scope is required too" {
+    assert capabilities_of(["https://www.googleapis.com/auth/gmail.modify"]) == []
+}
+
+test "mail:modify implies read and compose, in display order" {
+    assert capabilities_of(scopes_for(["mail:modify"])) == ["mail:read", "mail:compose", "mail:modify"]
+}
+
+test "drive.file does not imply drive:read and calendar.events does not imply calendar:read" {
+    assert capabilities_of(scopes_for(["drive:appfiles"])) == ["drive:appfiles"]
+    assert capabilities_of(scopes_for(["calendar:write"])) == ["calendar:write"]
+    assert !has(scopes_for(["drive:appfiles"]), "drive:read")
+    assert !has_any(scopes_for(["calendar:write"]), ["calendar:read", "drive:read"])
+    assert has_any(scopes_for(["calendar:write"]), ["calendar:read", "calendar:write"])
+}
+
+test "missing lists what an account lacks" {
+    assert missing(scopes_for(["mail:read"]), ["mail:read", "mail:settings", "drive:read"]) == ["mail:settings", "drive:read"]
+}
+
+test "presets expand to capabilities and unknown names expand to nothing" {
+    assert preset("read-only") == ["mail:read", "drive:read", "calendar:read"]
+    assert preset("scheduler") == ["calendar:read", "calendar:write"]
+    assert preset("full-access") == []
+    assert is_preset("inbox-assistant") && !is_preset("everything")
+    assert is_capability("drive:appfiles") && !is_capability("mail:reed")
+}
+
+test "legacy tiers map to capabilities" {
+    assert legacy_tier("full") == .Some(["mail:modify"])
+    assert legacy_tier("readonly") == .Some(["mail:read"])
+    assert legacy_tier("bogus") == .None
+}
+
+test "a narrowing reauth reports what it removes and a widening one what it adds" {
+    let current = scopes_for(["mail:modify", "drive:appfiles"])
+    assert removed_by(current, ["mail:read"]) == ["mail:compose", "mail:modify", "drive:appfiles"]
+    assert removed_by(current, ["mail:modify", "drive:appfiles", "drive:read"]) == []
+    assert added_by(current, ["mail:modify", "drive:read"]) == ["drive:read"]
+    assert added_by(current, ["mail:read"]) == []
+}
+
+test "every capability has a description and scopes, and gates name a remedy they accept" {
+    for capability in all() {
+        assert scopes_of(capability).len() > 0
+        assert info(capability).name != ""
+    }
+    assert gate("mail:read").is_valid()
+    assert gate_any(["calendar:read", "calendar:write"], "calendar:read").is_valid()
+    assert !Gate { accept: ["drive:read"], remedy: "drive:appfiles" }.is_valid()
+}

@@ -1,0 +1,47 @@
+namespace mcpg.api
+
+test "query pairs are percent-encoded and appended" {
+    assert with_query("https://x.test/a", [("q", "is:unread from:a b"), ("n", "5")]) == "https://x.test/a?q=is%3Aunread%20from%3Aa%20b&n=5"
+    assert with_query("https://x.test/a?alt=media", [("k", "v")]) == "https://x.test/a?alt=media&k=v"
+    assert segment("a/b c") == "a%2Fb%20c"
+}
+
+test "Google's error message is read from the body" {
+    assert error_message(r#"{"error":{"code":404,"message":"Requested entity was not found."}}"#) == "Requested entity was not found."
+    assert error_message(r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#) == "invalid_grant"
+    assert error_message(r#"{"error":{"code":403}}"#) == ""
+    assert error_message(r#"{"error":"invalid_client"}"#) == "invalid_client"
+    assert error_message("<html>") == ""
+}
+
+test "a JSON call sends the bearer token and reads the reply" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/gmail/v1/users/me/labels", 200, r#"{"labels":[{"id":"INBOX"}]}"#)
+        let reply = get("tok-1", "https://gmail.googleapis.com/gmail/v1/users/me/labels", [])?
+        assert mcpg.j.compact(reply) == r#"{"labels":[{"id":"INBOX"}]}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].headers.get("authorization") == .Some("Bearer tok-1")
+    }
+}
+
+test "a failing status carries Google's message and the status" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/drive/v3/files/x", 404, r#"{"error":{"code":404,"message":"File not found: x."}}"#)
+        http.ClientStubCtrl.on_get("/drive/v3/files/y", 500, "oops")
+        let missing = try get("t", "https://www.googleapis.com/drive/v3/files/x", [])
+        assert missing == .Err(mcpg.Failure { message: "File not found: x.", status: 404 })
+        let broken = try get("t", "https://www.googleapis.com/drive/v3/files/y", [])
+        assert broken == .Err(mcpg.Failure { message: "Request failed with status code 500", status: 500 })
+    }
+}
+
+test "a form post encodes its fields" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"a"}"#)
+        let reply = form("https://oauth2.googleapis.com/token", [("grant_type", "refresh_token"), ("redirect_uri", "http://127.0.0.1:1/callback")])?
+        assert mcpg.j.get_str(reply, "access_token") == .Some("a")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+    }
+}

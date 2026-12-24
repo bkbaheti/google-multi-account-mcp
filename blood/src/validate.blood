@@ -1,0 +1,97 @@
+/// Checks tool and prompt arguments against their JSON Schema, and reports problems in the
+/// same words the TypeScript server's zod schemas used.
+namespace mcpg.validate
+
+/// The JavaScript name for a value's type, as zod reports it.
+pub fn js_type(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+priv fn path_value(path: Vec<std.json.Value>) -> std.json.Value { mcpg.j.arr(path) }
+
+priv fn wrong_type(expected: str, received: str, path: Vec<std.json.Value>) -> std.json.Value {
+    mcpg.j.obj([
+        ("expected", mcpg.j.s(expected)),
+        ("code", mcpg.j.s("invalid_type")),
+        ("path", path_value(path)),
+        ("message", mcpg.j.s("Invalid input: expected $expected, received $received")),
+    ])
+}
+
+priv fn wrong_option(options: Vec<str>, path: Vec<std.json.Value>) -> std.json.Value {
+    let quoted: Vec<str> = []
+    for o in options { quoted.push("\"$o\"") }
+    mcpg.j.obj([
+        ("code", mcpg.j.s("invalid_value")),
+        ("values", mcpg.j.strs(options)),
+        ("path", path_value(path)),
+        ("message", mcpg.j.s("Invalid option: expected one of ${std.text.join(quoted, "|")}")),
+    ])
+}
+
+priv fn with_step(path: Vec<std.json.Value>, step: std.json.Value) -> Vec<std.json.Value> {
+    let next = path.clone()
+    next.push(step.clone())
+    next
+}
+
+/// Checks one value against one schema node, adding a problem for each mismatch.
+priv fn check(schema: std.json.Value, value: std.json.Value, path: Vec<std.json.Value>, mut issues: Vec<std.json.Value>) {
+    let expected = mcpg.j.text(schema, "type")
+    if mcpg.j.get_strs(schema, "enum") is .Some(options) {
+        let chosen = value.as_str() ?? ""
+        if !value.is_str() || !options.contains(chosen) { issues.push(wrong_option(options, path)) }
+        return
+    }
+    let received = js_type(value)
+    if expected != "" && expected != received {
+        issues.push(wrong_type(expected, received, path))
+        return
+    }
+    if expected == "array" {
+        if mcpg.j.get(schema, "items") is .Some(item_schema) {
+            let n: u64 = 0
+            for item in mcpg.j.items(value) {
+                check(item_schema, item, with_step(path, mcpg.j.u(n)), mut issues)
+                n += 1
+            }
+        }
+    }
+    if expected == "object" { check_object(schema, value, path, mut issues) }
+}
+
+/// Checks the declared properties of an object, in schema order. Undeclared keys are ignored.
+priv fn check_object(schema: std.json.Value, value: std.json.Value, path: Vec<std.json.Value>, mut issues: Vec<std.json.Value>) {
+    let .Some(properties) = mcpg.j.get(schema, "properties") else { return }
+    let required = mcpg.j.texts(schema, "required")
+    for key in mcpg.j.keys(properties) {
+        let .Some(property) = mcpg.j.get(properties, key) else { continue }
+        let step = with_step(path, mcpg.j.s(key))
+        match mcpg.j.get(value, key) {
+            .Some(given) => check(property, given, step, mut issues),
+            .None => {
+                if required.contains(key) {
+                    if mcpg.j.get_strs(property, "enum") is .Some(options) { issues.push(wrong_option(options, step)) }
+                    else { issues.push(wrong_type(mcpg.j.text(property, "type"), "undefined", step)) }
+                }
+            },
+        }
+    }
+}
+
+/// Every problem with `args` under the object schema `schema`; empty when the arguments fit.
+pub fn problems(schema: std.json.Value, args: std.json.Value) -> Vec<std.json.Value> {
+    let issues: Vec<std.json.Value> = []
+    check_object(schema, args, [], mut issues)
+    issues
+}
+
+/// The problems as zod prints them: a two-space JSON array.
+pub fn describe(issues: Vec<std.json.Value>) -> str { mcpg.j.pretty(mcpg.j.arr(issues)) }

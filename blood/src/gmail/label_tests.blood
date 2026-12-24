@@ -1,0 +1,150 @@
+namespace mcpg.gmail
+
+test "labels are listed with type, visibility and colour, and counted" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/labels", 200, r##"{"labels":[{"id":"INBOX","name":"INBOX","type":"system","messageListVisibility":"hide","labelListVisibility":"labelShow"},{"id":"Label_4417","name":"Clients/Northwind","type":"user","color":{"textColor":"#ffffff","backgroundColor":"#16a765"}},{"id":"Label_9","name":"Receipts"}]}"##)
+        let reply = run_tool("gmail_list_labels", r#"{"accountId":"reader"}"#)?
+        assert mcpg.testkit.compact(reply) == r##"{"labels":[{"id":"INBOX","name":"INBOX","type":"system","messageListVisibility":"hide","labelListVisibility":"labelShow"},{"id":"Label_4417","name":"Clients/Northwind","type":"user","color":{"textColor":"#ffffff","backgroundColor":"#16a765"}},{"id":"Label_9","name":"Receipts","type":"user"}],"count":3}"##
+        assert http.ClientStubCtrl.requests()[0].url == "$API/labels"
+    }
+}
+
+test "an account with no labels gets an empty list" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/labels", 200, "{}")
+        assert run_tool("gmail_list_labels", r#"{"accountId":"work"}"#)?.text == "{\n  \"labels\": [],\n  \"count\": 0\n}"
+    }
+}
+
+test "modifying labels posts both lists, defaulting each to empty" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/messages/18f3a2b4c5d6e7f8/modify", 200, r#"{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","labelIds":["INBOX","STARRED"]}"#)
+        let reply = run_tool("gmail_modify_labels", r#"{"accountId":"work","messageId":"18f3a2b4c5d6e7f8","addLabelIds":["STARRED"]}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"success":true,"message":"Labels modified successfully","updatedMessage":{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","labelIds":["INBOX","STARRED"]}}"#
+        let _ = run_tool("gmail_modify_labels", r#"{"accountId":"work","messageId":"18f3a2b4c5d6e7f8","addLabelIds":["Label_9"],"removeLabelIds":["UNREAD","INBOX"]}"#)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == http.Method.Post && sent[0].url == "$API/messages/18f3a2b4c5d6e7f8/modify"
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"addLabelIds":["STARRED"],"removeLabelIds":[]}"#
+        assert mcpg.testkit.body_text(sent[1]) == r#"{"addLabelIds":["Label_9"],"removeLabelIds":["UNREAD","INBOX"]}"#
+    }
+}
+
+test "mark read removes UNREAD and mark unread adds it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/messages/18f3a2b4c5d6e7f8/modify", 200, r#"{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000"}"#)
+        let read = run_tool("gmail_mark_read_unread", r#"{"accountId":"work","messageId":"18f3a2b4c5d6e7f8","markAsRead":true}"#)?
+        let unread = run_tool("gmail_mark_read_unread", r#"{"accountId":"work","messageId":"18f3a2b4c5d6e7f8","markAsRead":false}"#)?
+        assert mcpg.testkit.compact(read) == r#"{"success":true,"message":"Message marked as read","updatedMessage":{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000"}}"#
+        assert mcpg.testkit.compact(unread) == r#"{"success":true,"message":"Message marked as unread","updatedMessage":{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000"}}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"addLabelIds":[],"removeLabelIds":["UNREAD"]}"#
+        assert mcpg.testkit.body_text(sent[1]) == r#"{"addLabelIds":["UNREAD"],"removeLabelIds":[]}"#
+    }
+}
+
+test "archive removes INBOX; trash and untrash call their own endpoints" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/messages/18f3a2b4c5d6e7f8/modify", 200, r#"{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","labelIds":["IMPORTANT"]}"#)
+        http.ClientStubCtrl.on_post("$PATH/messages/18f3a2b4c5d6e7f8/trash", 200, r#"{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","labelIds":["TRASH"]}"#)
+        http.ClientStubCtrl.on_post("$PATH/messages/18f3a2b4c5d6e7f8/untrash", 200, r#"{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","labelIds":["INBOX"]}"#)
+        let archived = run_tool("gmail_archive", r#"{"accountId":"work","messageId":"18f3a2b4c5d6e7f8"}"#)?
+        let trashed = run_tool("gmail_trash", r#"{"accountId":"work","messageId":"18f3a2b4c5d6e7f8"}"#)?
+        let restored = run_tool("gmail_untrash", r#"{"accountId":"work","messageId":"18f3a2b4c5d6e7f8"}"#)?
+        assert mcpg.testkit.compact(archived) == r#"{"success":true,"message":"Message archived (removed from INBOX)","updatedMessage":{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","labelIds":["IMPORTANT"]}}"#
+        assert mcpg.testkit.compact(trashed) == r#"{"success":true,"message":"Message moved to Trash","updatedMessage":{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","labelIds":["TRASH"]}}"#
+        assert mcpg.testkit.compact(restored) == r#"{"success":true,"message":"Message restored from Trash","updatedMessage":{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","labelIds":["INBOX"]}}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"addLabelIds":[],"removeLabelIds":["INBOX"]}"#
+        assert sent[1].method == http.Method.Post && sent[1].url == "$API/messages/18f3a2b4c5d6e7f8/trash" && mcpg.testkit.body_text(sent[1]) == ""
+        assert sent[2].url == "$API/messages/18f3a2b4c5d6e7f8/untrash"
+    }
+}
+
+test "a batch change of more than 100 messages asks for confirmation first" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let ids: Vec<str> = []
+        for n in 0..101 { ids.push("18f3a2b4c5d6e$n") }
+        let args = mcpg.j.compact(mcpg.j.obj([("accountId", mcpg.j.s("work")), ("messageIds", mcpg.j.strs(ids)), ("addLabelIds", mcpg.j.strs(["Label_9"]))]))
+        let reply = run_tool("gmail_batch_modify_labels", args)?
+        assert !reply.is_error
+        assert reply.text == "{\n  \"success\": false,\n  \"requiresConfirmation\": true,\n  \"message\": \"This operation will modify 101 messages. Set confirm: true to proceed.\",\n  \"affectedCount\": 101\n}"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a small batch runs without confirmation and a confirmed one is capped at 1000 ids" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/messages/batchModify", 204, "")
+        let small = run_tool("gmail_batch_modify_labels", r#"{"accountId":"work","messageIds":["18f3a2b4c5d6e7f8","18f3a2b4c5d6e7f9"],"removeLabelIds":["INBOX"]}"#)?
+        assert small.text == "{\n  \"success\": true,\n  \"message\": \"Labels modified on 2 messages\",\n  \"affectedCount\": 2\n}"
+        let ids: Vec<str> = []
+        for n in 0..1005 { ids.push("m$n") }
+        let args = mcpg.j.compact(mcpg.j.obj([("accountId", mcpg.j.s("work")), ("messageIds", mcpg.j.strs(ids)), ("addLabelIds", mcpg.j.strs(["Label_9"])), ("confirm", mcpg.j.b(true))]))
+        let big = run_tool("gmail_batch_modify_labels", args)?
+        assert mcpg.testkit.compact(big) == r#"{"success":true,"message":"Labels modified on 1000 messages","affectedCount":1000}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "$API/messages/batchModify"
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"ids":["18f3a2b4c5d6e7f8","18f3a2b4c5d6e7f9"],"addLabelIds":[],"removeLabelIds":["INBOX"]}"#
+        let posted = std.json.Value.parse(mcpg.testkit.body_text(sent[1]))?
+        assert mcpg.j.items(mcpg.j.get(posted, "ids") ?? mcpg.j.null()).len() == 1000
+    }
+}
+
+test "creating a label sends name, visibility and colour, and returns id, name and type" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/labels", 200, r#"{"id":"Label_4417","name":"Clients/Northwind","type":"user","labelListVisibility":"labelShow"}"#)
+        let reply = run_tool("gmail_create_label", r##"{"accountId":"work","name":"Clients/Northwind","labelListVisibility":"labelShow","backgroundColor":"#16a765"}"##)?
+        assert mcpg.testkit.compact(reply) == r#"{"success":true,"message":"Label created successfully","label":{"id":"Label_4417","name":"Clients/Northwind","type":"user"}}"#
+        let _ = run_tool("gmail_create_label", r#"{"accountId":"work","name":"Receipts"}"#)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == http.Method.Post && sent[0].url == "$API/labels"
+        assert mcpg.testkit.body_text(sent[0]) == r##"{"name":"Clients/Northwind","labelListVisibility":"labelShow","color":{"backgroundColor":"#16a765"}}"##
+        assert mcpg.testkit.body_text(sent[1]) == r#"{"name":"Receipts"}"#
+    }
+}
+
+test "updating a label patches only the fields given" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_patch("$PATH/labels/Label_4417", 200, r#"{"id":"Label_4417","name":"Clients/Northwind Traders","type":"user"}"#)
+        let reply = run_tool("gmail_update_label", r##"{"accountId":"work","labelId":"Label_4417","name":"Clients/Northwind Traders","messageListVisibility":"hide","textColor":"#ffffff","backgroundColor":"#16a765"}"##)?
+        assert mcpg.testkit.compact(reply) == r#"{"success":true,"message":"Label updated successfully","label":{"id":"Label_4417","name":"Clients/Northwind Traders","type":"user"}}"#
+        let _ = run_tool("gmail_update_label", r#"{"accountId":"work","labelId":"Label_4417","labelListVisibility":"labelHide"}"#)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == http.Method.Patch && sent[0].url == "$API/labels/Label_4417"
+        assert mcpg.testkit.body_text(sent[0]) == r##"{"name":"Clients/Northwind Traders","messageListVisibility":"hide","color":{"backgroundColor":"#16a765","textColor":"#ffffff"}}"##
+        assert mcpg.testkit.body_text(sent[1]) == r#"{"labelListVisibility":"labelHide"}"#
+    }
+}
+
+test "deleting a label asks for confirmation, then deletes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_delete("$PATH/labels/Label_4417", 204, "")
+        let asked = run_tool("gmail_delete_label", r#"{"accountId":"work","labelId":"Label_4417"}"#)?
+        assert !asked.is_error
+        assert asked.text == "{\n  \"success\": false,\n  \"requiresConfirmation\": true,\n  \"message\": \"Label deletion is permanent. Set confirm: true to proceed.\",\n  \"labelId\": \"Label_4417\"\n}"
+        assert http.ClientStubCtrl.request_count() == 0
+        let done = run_tool("gmail_delete_label", r#"{"accountId":"work","labelId":"Label_4417","confirm":true}"#)?
+        assert done.text == "{\n  \"success\": true,\n  \"message\": \"Label deleted successfully\",\n  \"deletedLabelId\": \"Label_4417\"\n}"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].method == http.Method.Delete && sent[0].url == "$API/labels/Label_4417"
+    }
+}
+
+test "ids in a path are percent-encoded" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 200, body: std.bytes.of_str(r#"{"id":"x","threadId":"y"}"#) }))
+        let _ = run_tool("gmail_trash", r#"{"accountId":"work","messageId":"a/b c"}"#)?
+        assert http.ClientStubCtrl.requests()[0].url == "$API/messages/a%2Fb%20c/trash"
+    }
+}

@@ -1,0 +1,62 @@
+/// Google Calendar tools. Names, descriptions and argument schemas as `tools/list` shows them.
+namespace mcpg.catalog
+
+pub fn calendar() -> Vec<mcpg.ToolDef> {
+    [
+        mcpg.ToolDef {
+            name: "calendar_list_calendars",
+            description: r#"List all calendars for a Google account (primary, shared, subscribed). Each entry reports accessRole ("owner", "writer", "writerWithoutPrivateAccess", "reader", "freeBusyReader") and a derived canEdit flag saying whether events can be created or changed on it."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"maxResults":{"description":"Calendars per page (Google defaults to 100, maximum 250)","type":"number"},"pageToken":{"description":"Token for pagination","type":"string"},"showHidden":{"description":"Include calendars hidden in the Calendar UI","type":"boolean"},"showDeleted":{"description":"Include deleted calendar list entries","type":"boolean"}},"required":["accountId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "calendar_list_colors",
+            description: r#"List the Google Calendar colour palettes. Returns the 11 event colours (the ids accepted by calendar_create_event and calendar_update_event) with their hex values and Calendar UI names, plus the 24 calendar colours. Event and calendar palettes are separate: the same name has a different id in each."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"}},"required":["accountId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "calendar_list_events",
+            description: r#"List events from a Google Calendar within a time range. Defaults to primary calendar."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"calendarId":{"description":"Calendar ID (default: \"primary\")","type":"string"},"timeMin":{"description":"Start of time range (RFC3339, e.g., \"2024-01-01T00:00:00Z\")","type":"string"},"timeMax":{"description":"End of time range (RFC3339, e.g., \"2024-12-31T23:59:59Z\")","type":"string"},"maxResults":{"description":"Maximum number of events to return (default: 20)","type":"number"},"pageToken":{"description":"Token for pagination","type":"string"}},"required":["accountId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "calendar_get_event",
+            description: r#"Get full details for a specific Google Calendar event."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"eventId":{"type":"string","description":"The event ID"},"calendarId":{"description":"Calendar ID (default: \"primary\")","type":"string"}},"required":["accountId","eventId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "calendar_search_events",
+            description: r#"Search for Google Calendar events by text query. Searches summary, description, location, and attendees."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"query":{"type":"string","description":"Search text to find in events"},"calendarId":{"description":"Calendar ID (default: \"primary\")","type":"string"},"timeMin":{"description":"Start of time range (RFC3339)","type":"string"},"timeMax":{"description":"End of time range (RFC3339)","type":"string"},"maxResults":{"description":"Maximum number of events to return (default: 20)","type":"number"}},"required":["accountId","query"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "calendar_freebusy",
+            description: r#"Check free/busy status for one or more Google Calendars within a time range."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"timeMin":{"type":"string","description":"Start of time range (RFC3339)"},"timeMax":{"type":"string","description":"End of time range (RFC3339)"},"calendarIds":{"description":"Calendar IDs to check (default: [\"primary\"])","type":"array","items":{"type":"string"}}},"required":["accountId","timeMin","timeMax"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "calendar_create_event",
+            description: r#"Create a new Google Calendar event. If attendees are included, requires confirm: true as a safety gate since it will send calendar invitations."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"summary":{"type":"string","description":"Event title/summary"},"start":{"type":"string","description":"Start time (RFC3339 for timed event, e.g., \"2024-01-15T09:00:00-05:00\") or date (YYYY-MM-DD for all-day event)"},"end":{"type":"string","description":"End time (RFC3339 for timed event) or date (YYYY-MM-DD for all-day event)"},"description":{"description":"Event description","type":"string"},"location":{"description":"Event location","type":"string"},"attendees":{"description":"Email addresses of attendees","type":"array","items":{"type":"string"}},"timeZone":{"description":"Time zone (e.g., \"America/New_York\"). Required for timed events without offset.","type":"string"},"calendarId":{"description":"Calendar ID (default: \"primary\")","type":"string"},"recurrence":{"description":"Recurrence rules (e.g., [\"RRULE:FREQ=WEEKLY;COUNT=10\"])","type":"array","items":{"type":"string"}},"addMeet":{"description":"Generate a new Google Meet conference and attach it to the event","type":"boolean"},"meetingCode":{"description":"Attach an EXISTING Google Meet conference instead of generating one. Accepts a code (\"abc-defg-hij\") or a https://meet.google.com/... URL. Requires confirm: true — access stays tied to the original event's guest list. Cannot be combined with addMeet.","type":"string"},"colorId":{"description":"Event colour: an id 1-11, or a Calendar colour name (Lavender, Sage, Grape, Flamingo, Banana, Tangerine, Peacock, Graphite, Blueberry, Basil, Tomato). Omit to inherit the calendar's colour. Use calendar_list_colors to see the palette.","type":"string"},"confirm":{"description":"Set to true to confirm creating an event with attendees (sends invitations) or reusing an existing meeting code","type":"boolean"}},"required":["accountId","summary","start","end"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "calendar_update_event",
+            description: r#"Update an existing Google Calendar event. Requires confirm: true if the event has attendees or attendees are being added, since it will send update notifications."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"eventId":{"type":"string","description":"The event ID to update"},"summary":{"description":"New event title/summary","type":"string"},"start":{"description":"New start time (RFC3339) or date (YYYY-MM-DD for all-day)","type":"string"},"end":{"description":"New end time (RFC3339) or date (YYYY-MM-DD for all-day)","type":"string"},"description":{"description":"New event description","type":"string"},"location":{"description":"New event location","type":"string"},"attendees":{"description":"New attendee email addresses (replaces existing attendees)","type":"array","items":{"type":"string"}},"timeZone":{"description":"Time zone (e.g., \"America/New_York\")","type":"string"},"calendarId":{"description":"Calendar ID (default: \"primary\")","type":"string"},"addMeet":{"description":"Generate a new Google Meet conference and attach it to the event","type":"boolean"},"meetingCode":{"description":"Attach an EXISTING Google Meet conference. Accepts a code (\"abc-defg-hij\") or a https://meet.google.com/... URL. Requires confirm: true — access stays tied to the original event's guest list. Cannot be combined with addMeet or removeConferencing.","type":"string"},"removeConferencing":{"description":"Remove the video conference currently attached to the event","type":"boolean"},"colorId":{"description":"New event colour: an id 1-11, or a Calendar colour name (Lavender, Sage, Grape, Flamingo, Banana, Tangerine, Peacock, Graphite, Blueberry, Basil, Tomato). A colour-only update notifies no attendees and needs no confirm. Recurrence matters: an instance id (what calendar_list_events and calendar_search_events return) colours that one occurrence, while the recurring event id colours the whole series. Use calendar_list_colors to see the palette.","type":"string"},"resetColor":{"description":"Reset the event to its calendar's default colour, following the same instance-vs-series rule as colorId. Cannot be combined with colorId.","type":"boolean"},"confirm":{"description":"Set to true to confirm updating an event with attendees (sends notifications) or reusing an existing meeting code","type":"boolean"}},"required":["accountId","eventId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "calendar_delete_event",
+            description: r#"Delete a Google Calendar event. Requires confirm: true if the event has attendees, since they will be notified of the cancellation."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"eventId":{"type":"string","description":"The event ID to delete"},"calendarId":{"description":"Calendar ID (default: \"primary\")","type":"string"},"confirm":{"description":"Set to true to confirm deleting event with attendees","type":"boolean"}},"required":["accountId","eventId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "calendar_rsvp",
+            description: r#"Respond to a Google Calendar invitation (accept, decline, or tentatively accept)."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"eventId":{"type":"string","description":"The event ID to respond to"},"response":{"type":"string","enum":["accepted","declined","tentative"],"description":"RSVP response"},"calendarId":{"description":"Calendar ID (default: \"primary\")","type":"string"}},"required":["accountId","eventId","response"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "calendar_move_event",
+            description: r#"Move a Google Calendar event to a different calendar."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"eventId":{"type":"string","description":"The event ID to move"},"destinationCalendarId":{"type":"string","description":"The destination calendar ID"},"sourceCalendarId":{"description":"Source calendar ID (default: \"primary\")","type":"string"}},"required":["accountId","eventId","destinationCalendarId"]}"#,
+        },
+    ]
+}

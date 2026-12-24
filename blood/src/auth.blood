@@ -1,0 +1,67 @@
+/// Access tokens for API calls: read from storage, refreshed when close to expiry.
+namespace mcpg.auth
+
+pub const TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+pub const REVOKE_URL: str = "https://oauth2.googleapis.com/revoke"
+
+/// A token is refreshed when it has less than this long to live.
+priv const REFRESH_MARGIN_MS: u64 = 300_000
+
+/// Wall-clock time in milliseconds since 1970, as JavaScript's `Date.now()` gave it.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// When a token response expires: `expires_in` seconds from now, or one hour when absent.
+pub fn expiry_of(response: std.json.Value) -> u64 needs { std.sys.Clock } {
+    let seconds = (mcpg.j.get_f64(response, "expires_in") ?? 3600.0).to_u64()
+    now_ms() + seconds * 1000
+}
+
+priv fn refresh(account_id: str, token: mcpg.TokenData) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let client = mcpg.config.oauth_client()?
+    let response = mcpg.api.form(TOKEN_URL, [
+        ("refresh_token", token.refresh_token.clone()),
+        ("client_id", client.client_id.clone()),
+        ("client_secret", client.client_secret.clone()),
+        ("grant_type", "refresh_token"),
+    ])?
+    let fresh = mcpg.TokenData {
+        access_token: mcpg.j.text(response, "access_token"),
+        refresh_token: token.refresh_token.clone(),
+        expires_at: expiry_of(response),
+        scopes: token.scopes.clone(),
+    }
+    mcpg.Tokens.save(account_id, fresh)?
+    fresh.access_token
+}
+
+/// A usable access token for the account named by ID, alias or email. Marks the account used.
+pub fn access_token(account_ref: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let id = match mcpg.accounts.resolve(account_ref)? {
+        .Some(account) => account.id,
+        .None => account_ref.clone(),
+    }
+    mcpg.accounts.touch(id)?
+    let .Some(token) = mcpg.Tokens.load(id)? else { fail mcpg.Failure { message: "No token found for account $id" } }
+    if now_ms() + REFRESH_MARGIN_MS >= token.expires_at { return refresh(id, token)? }
+    token.access_token
+}
+
+/// Revokes the account's token at Google, ignoring a refusal, and forgets it locally.
+pub fn revoke(account_id: str) needs { mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let .Some(token) = mcpg.Tokens.load(account_id)? else { return }
+    let _: Option<mcpg.api.Response> = try mcpg.api.send(mcpg.api.Request {
+        method: http.Method.Post,
+        url: REVOKE_URL,
+        query: [("token", token.access_token.clone())],
+        content_type: "application/x-www-form-urlencoded",
+    })
+    mcpg.Tokens.remove(account_id)?
+}
+
+/// Removes an account: its token is revoked and forgotten, then its record is dropped.
+/// `false` when the account is unknown.
+pub fn remove_account(account_id: str) -> bool needs { std.sys.Env, std.sys.Fs, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    if mcpg.accounts.resolve(account_id)? is .None { return false }
+    let _: Option<()> = try revoke(account_id)
+    mcpg.accounts.forget(account_id)?
+}

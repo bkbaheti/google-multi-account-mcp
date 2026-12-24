@@ -1,0 +1,56 @@
+namespace mcpg.drive
+
+test "a Workspace file has a default export format and other files have none" {
+    assert default_export_mime("application/vnd.google-apps.document") == .Some("text/plain")
+    assert default_export_mime("application/vnd.google-apps.spreadsheet") == .Some("text/csv")
+    assert default_export_mime("application/vnd.google-apps.presentation") == .Some("text/plain")
+    assert default_export_mime("application/vnd.google-apps.drawing") == .Some("image/png")
+    assert default_export_mime("application/pdf") == .None
+    assert default_export_mime("application/vnd.google-apps.folder") == .None
+}
+
+test "export extensions come from the table, then the subtype, then bin" {
+    assert export_extension("application/vnd.openxmlformats-officedocument.wordprocessingml.document") == "docx"
+    assert export_extension("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") == "xlsx"
+    assert export_extension("text/plain") == "txt"
+    assert export_extension("image/jpeg") == "jpg"
+    assert export_extension("application/pdf") == "pdf"
+    assert export_extension("text/csv") == "csv"
+    assert export_extension("image/svg+xml") == "svg"
+    assert export_extension("application/zip") == "zip"
+    assert export_extension("application/vnd.something-unusual") == "bin"
+    assert export_extension("application/x-Upper") == "bin"
+    assert export_extension("nonsense") == "bin"
+}
+
+test "text formats are text, json and xml" {
+    assert is_text_mime("text/plain") && is_text_mime("text/csv") && is_text_mime("application/json") && is_text_mime("application/xml")
+    assert !is_text_mime("image/png") && !is_text_mime("application/pdf")
+}
+
+test "comment page size defaults to 20 and is floored into 1 to 100" {
+    assert clamp_page_size(.None) == 20
+    assert clamp_page_size(.Some(500.0)) == 100
+    assert clamp_page_size(.Some(0.0)) == 1
+    assert clamp_page_size(.Some(-5.0)) == 1
+    assert clamp_page_size(.Some(42.9)) == 42
+    assert clamp_page_size(.Some(100.0)) == 100
+}
+
+test "a full Drive file converts with its optional fields in order" {
+    let f = mcpg.j.parse_or_null(r#"{"kind":"drive#file","id":"1xQ7rT","name":"Q3 roadmap.docx","mimeType":"application/pdf","size":"48213","createdTime":"2026-03-02T09:15:00.000Z","modifiedTime":"2026-03-04T11:00:00.000Z","parents":["0AFolder"],"webViewLink":"https://drive.google.com/file/d/1xQ7rT/view","owners":[{"emailAddress":"priya.nair@example.org","displayName":"Priya Nair","kind":"drive#user"},{"displayName":""}],"shared":true,"trashed":false,"driveId":"0ASharedEng"}"#)
+    assert mcpg.j.compact(convert_file(f)) == r#"{"id":"1xQ7rT","name":"Q3 roadmap.docx","mimeType":"application/pdf","size":"48213","createdTime":"2026-03-02T09:15:00.000Z","modifiedTime":"2026-03-04T11:00:00.000Z","parents":["0AFolder"],"webViewLink":"https://drive.google.com/file/d/1xQ7rT/view","owners":[{"emailAddress":"priya.nair@example.org","displayName":"Priya Nair"},{"emailAddress":""}],"shared":true,"trashed":false,"driveId":"0ASharedEng"}"#
+}
+
+test "a bare Drive file converts to id, name and mimeType, with empty text for missing ones" {
+    assert mcpg.j.compact(convert_file(mcpg.j.parse_or_null(r#"{"id":"1abc"}"#))) == r#"{"id":"1abc","name":"","mimeType":""}"#
+    assert mcpg.j.compact(convert_file(mcpg.j.parse_or_null(r#"{"id":"1abc","name":"notes.txt","mimeType":"text/plain","size":"","shared":null,"parents":[],"trashed":false}"#))) == r#"{"id":"1abc","name":"notes.txt","mimeType":"text/plain","parents":[],"trashed":false}"#
+}
+
+test "a saved file name keeps only its last segment" {
+    assert safe_file_name("Q3 roadmap.pdf") == "Q3 roadmap.pdf"
+    assert safe_file_name("../../etc/passwd") == "passwd"
+    assert safe_file_name("reports/2026/summary.csv") == "summary.csv"
+    assert safe_file_name("folder/") == "folder"
+    assert safe_file_name("win\\style\\name.txt") == "win_style_name.txt"
+}

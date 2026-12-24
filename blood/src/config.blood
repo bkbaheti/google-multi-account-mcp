@@ -1,0 +1,135 @@
+/// The config file: connected accounts and optional OAuth client credentials.
+/// It lives at `~/.config/mcp-google/config.json` unless `MCP_GOOGLE_CONFIG_PATH` names another.
+namespace mcpg.config
+
+pub struct OAuthClient {
+    pub client_id: str
+    pub client_secret: str
+}
+
+pub struct Config {
+    pub accounts: Vec<mcpg.Account> = []
+    pub oauth_client_id: Option<str> = .None
+    pub oauth_client_secret: Option<str> = .None
+}
+
+/// The shared public OAuth client. It is a Google "Desktop app" client, whose secret is not
+/// confidential: PKCE is what protects the flow. `gcloud` and the GitHub CLI do the same.
+pub const DEFAULT_OAUTH_CLIENT_ID: str = "162760119336-lvkrke1g3kne3pe4jb8trb1gu6ik7sbi.apps.googleusercontent.com"
+pub const DEFAULT_OAUTH_CLIENT_SECRET: str = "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"
+
+pub fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "." }
+
+/// The directory that holds the default config file and the token files.
+pub fn default_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(home_dir(), ".config"), "mcp-google")
+}
+
+pub fn path() -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var("MCP_GOOGLE_CONFIG_PATH") ?? ""
+    if given != "" { given } else { std.path.join(default_dir(), "config.json") }
+}
+
+priv fn account_value(a: mcpg.Account) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", mcpg.j.s(a.id))
+    o.push("email", mcpg.j.s(a.email))
+    if a.alias is .Some(alias) { o.push("alias", mcpg.j.s(alias)) }
+    if a.description is .Some(description) { o.push("description", mcpg.j.s(description)) }
+    o.push("labels", mcpg.j.strs(a.labels))
+    o.push("scopes", mcpg.j.strs(a.scopes))
+    o.push("addedAt", mcpg.j.s(a.added_at))
+    if a.last_used_at is .Some(at) { o.push("lastUsedAt", mcpg.j.s(at)) }
+    o.finish()
+}
+
+/// The config as the file holds it.
+pub fn to_value(c: Config) -> std.json.Value {
+    let accounts: Vec<std.json.Value> = []
+    for a in c.accounts { accounts.push(account_value(a)) }
+    let o = std.json.object()
+    o.push("version", mcpg.j.u(1))
+    o.push("accounts", mcpg.j.arr(accounts))
+    if c.oauth_client_id is .Some(_) || c.oauth_client_secret is .Some(_) {
+        let oauth = std.json.object()
+        if c.oauth_client_id is .Some(id) { oauth.push("clientId", mcpg.j.s(id)) }
+        if c.oauth_client_secret is .Some(secret) { oauth.push("clientSecret", mcpg.j.s(secret)) }
+        o.push("oauth", oauth.finish())
+    }
+    o.finish()
+}
+
+priv fn invalid(what: str) -> mcpg.Failure { mcpg.Failure { message: "Invalid config file: $what" } }
+
+priv fn account_from(v: std.json.Value) -> mcpg.Account fails { mcpg.Failure } {
+    let .Some(id) = mcpg.j.get_str(v, "id") else { fail invalid("an account has no id") }
+    let .Some(email) = mcpg.j.get_str(v, "email") else { fail invalid("account $id has no email") }
+    let .Some(scopes) = mcpg.j.get_strs(v, "scopes") else { fail invalid("account $id has no scopes") }
+    let .Some(added_at) = mcpg.j.get_str(v, "addedAt") else { fail invalid("account $id has no addedAt") }
+    mcpg.Account {
+        id,
+        email,
+        alias: mcpg.j.get_str(v, "alias"),
+        description: mcpg.j.get_str(v, "description"),
+        labels: mcpg.j.texts(v, "labels"),
+        scopes,
+        added_at,
+        last_used_at: mcpg.j.get_str(v, "lastUsedAt"),
+    }
+}
+
+/// Reads a config from its JSON text.
+pub fn parse(text: str, from_path: str) -> Config fails { mcpg.Failure } {
+    let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail mcpg.Failure { message: "Invalid JSON in config file: $from_path" } }
+    if mcpg.j.get_i64(root, "version") != .Some(1) { fail invalid("version must be 1") }
+    let accounts: Vec<mcpg.Account> = []
+    if mcpg.j.get(root, "accounts") is .Some(list) {
+        if !list.is_array() { fail invalid("accounts must be a list") }
+        for item in mcpg.j.items(list) { accounts.push(account_from(item)?) }
+    }
+    let config = Config { accounts }
+    if mcpg.j.get(root, "oauth") is .Some(oauth) {
+        config.oauth_client_id = mcpg.j.get_str(oauth, "clientId")
+        config.oauth_client_secret = mcpg.j.get_str(oauth, "clientSecret")
+    }
+    config
+}
+
+priv fn io_error(what: str, at: str) -> mcpg.Failure { mcpg.Failure { message: "Could not $what config file: $at" } }
+
+pub fn save(c: Config) needs { std.sys.Env, std.sys.Fs } fails { mcpg.Failure } {
+    let at = path()
+    let dir = std.path.parent(at) ?? "."
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(at, mcpg.j.pretty(to_value(c)))?
+    } catch { std.sys.IoError { .. } => fail io_error("write", at) }
+}
+
+/// Loads the config, writing an empty one first when none exists.
+pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { mcpg.Failure } {
+    let at = path()
+    let present = try { std.sys.Fs.exists(at)? } catch { std.sys.IoError { .. } => fail io_error("read", at) }
+    if !present {
+        let empty = Config {}
+        save(empty)?
+        return empty
+    }
+    let text = try { std.sys.Fs.read_text(at)? } catch {
+        std.sys.IoError { .. } => fail io_error("read", at),
+        std.Malformed { .. } => fail mcpg.Failure { message: "Invalid JSON in config file: $at" },
+    }
+    parse(text, at)?
+}
+
+/// OAuth client credentials: environment first, then the config file, then the shared client.
+pub fn oauth_client() -> OAuthClient needs { std.sys.Env, std.sys.Fs } fails { mcpg.Failure } {
+    let env_id = std.sys.Env.var("GOOGLE_CLIENT_ID") ?? ""
+    let env_secret = std.sys.Env.var("GOOGLE_CLIENT_SECRET") ?? ""
+    if env_id != "" && env_secret != "" { return OAuthClient { client_id: env_id, client_secret: env_secret } }
+    let config = load()?
+    let file_id = config.oauth_client_id ?? ""
+    let file_secret = config.oauth_client_secret ?? ""
+    if file_id != "" && file_secret != "" { return OAuthClient { client_id: file_id, client_secret: file_secret } }
+    OAuthClient { client_id: DEFAULT_OAUTH_CLIENT_ID, client_secret: DEFAULT_OAUTH_CLIENT_SECRET }
+}

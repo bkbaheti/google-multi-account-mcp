@@ -1,0 +1,112 @@
+namespace mcpg.gmail
+
+/// A message with a PDF, a nested inline image and an unnamed part.
+priv fn invoice_message(id: str) -> str {
+    r#"{"id":"@ID@","threadId":"18f3a2b4c5d60000","payload":{"mimeType":"multipart/mixed","body":{"size":0},"parts":[{"partId":"0","mimeType":"text/plain","filename":"","body":{"size":12,"data":"SW52b2ljZSBhdHRhY2hlZA"}},{"partId":"1","mimeType":"application/pdf","filename":"invoice-2024-06.pdf","body":{"attachmentId":"ANGjdJ8pdf","size":48213}},{"partId":"2","mimeType":"multipart/related","filename":"","body":{"size":0},"parts":[{"partId":"2.1","mimeType":"image/png","filename":"logo/2024.png","body":{"attachmentId":"ANGjdJ8png","size":911}},{"partId":"2.2","filename":"","body":{"attachmentId":"ANGjdJ8raw"}}]}]}}"#.replace("@ID@", id)
+}
+
+test "attachments are listed from every depth with name, type and size" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8", 200, invoice_message("18f3a2b4c5d6e7f8"))
+        let reply = run_tool("gmail_list_attachments", r#"{"accountId":"reader","messageId":"18f3a2b4c5d6e7f8"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"attachments":[{"attachmentId":"ANGjdJ8pdf","filename":"invoice-2024-06.pdf","mimeType":"application/pdf","size":48213},{"attachmentId":"ANGjdJ8png","filename":"logo/2024.png","mimeType":"image/png","size":911},{"attachmentId":"ANGjdJ8raw","filename":"attachment","mimeType":"application/octet-stream","size":0}],"count":3}"#
+        assert http.ClientStubCtrl.requests()[0].url == "$API/messages/18f3a2b4c5d6e7f8?format=full"
+    }
+}
+
+test "a single-part message whose body is the attachment is listed as 'attachment'" {
+    let message = mcpg.gmail.client.message_of(std.json.Value.parse(r#"{"id":"m","threadId":"t","payload":{"mimeType":"application/zip","filename":"backup.zip","body":{"attachmentId":"ANGjdJ8zip","size":1024}}}"#)?)
+    let found = mcpg.gmail.client.attachments_of(message)
+    assert found.len() == 1
+    assert mcpg.j.compact(found[0].to_value()) == r#"{"attachmentId":"ANGjdJ8zip","filename":"attachment","mimeType":"application/zip","size":1024}"#
+    assert mcpg.gmail.client.attachments_of(std.json.Value.parse(r#"{"id":"m"}"#)?).len() == 0
+}
+
+test "an attachment is saved to disk under a safe name and described without its bytes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let bytes: Vec<u8> = [137, 80, 78, 71, 251, 255, 254]
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8", 200, invoice_message("18f3a2b4c5d6e7f8"))
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8/attachments/ANGjdJ8png", 200, r#"{"size":7,"data":"@D@"}"#.replace("@D@", mcpg.files.base64url(bytes)))
+        let reply = run_tool("gmail_get_attachment", r#"{"accountId":"reader","messageId":"18f3a2b4c5d6e7f8","filename":"logo/2024.png","outputDir":"/downloads/june"}"#)?
+        assert reply.text == "{\n  \"filename\": \"logo_2024.png\",\n  \"path\": \"/downloads/june/logo_2024.png\",\n  \"mimeType\": \"image/png\",\n  \"size\": 7\n}"
+        assert std.sys.Fs.read("/downloads/june/logo_2024.png")? == bytes
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2 && sent[1].url == "$API/messages/18f3a2b4c5d6e7f8/attachments/ANGjdJ8png"
+    }
+}
+
+test "an unknown attachment name lists the names that exist" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8", 200, invoice_message("18f3a2b4c5d6e7f8"))
+        let reply = run_tool("gmail_get_attachment", r#"{"accountId":"reader","messageId":"18f3a2b4c5d6e7f8","filename":"receipt.pdf","outputDir":"/downloads"}"#)?
+        assert reply.is_error
+        assert mcpg.testkit.compact(reply) == r#"{"code":"VALIDATION_ERROR","message":"Attachment \"receipt.pdf\" not found. Available: invoice-2024-06.pdf, logo/2024.png, attachment"}"#
+    }
+}
+
+test "an output directory with dot-dot is refused before anything is fetched" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let single = run_tool("gmail_get_attachment", r#"{"accountId":"reader","messageId":"18f3a2b4c5d6e7f8","filename":"invoice-2024-06.pdf","outputDir":"/downloads/../etc"}"#)?
+        assert single.text == "{\n  \"code\": \"VALIDATION_ERROR\",\n  \"message\": \"Output directory must not contain \\\"..\\\" path segments\"\n}"
+        let bulk = run_tool("gmail_bulk_save_attachments", r#"{"accountId":"reader","messageIds":["18f3a2b4c5d6e7f8"],"outputDir":"../outside"}"#)?
+        assert bulk.is_error && bulk.text == single.text
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "an attachment with no data is reported as empty" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8", 200, invoice_message("18f3a2b4c5d6e7f8"))
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8/attachments/ANGjdJ8pdf", 200, r#"{"size":0}"#)
+        let reply = run_tool("gmail_get_attachment", r#"{"accountId":"reader","messageId":"18f3a2b4c5d6e7f8","filename":"invoice-2024-06.pdf","outputDir":"/downloads"}"#)?
+        assert reply.is_error
+        assert mcpg.testkit.compact(reply) == r#"{"code":"UNKNOWN_ERROR","message":"Attachment data is empty"}"#
+    }
+}
+
+test "a bulk download saves every attachment with the message id prefix and reports a manifest" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8", 200, invoice_message("18f3a2b4c5d6e7f8"))
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8/attachments/ANGjdJ8pdf", 200, r#"{"data":"JVBERi0xLjQK"}"#)
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8/attachments/ANGjdJ8png", 200, r#"{"data":"iVBORw"}"#)
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8/attachments/ANGjdJ8raw", 500, r#"{"error":{"code":500,"message":"Backend Error"}}"#)
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6dead", 404, r#"{"error":{"code":404,"message":"Requested entity was not found."}}"#)
+        let reply = run_tool("gmail_bulk_save_attachments", r#"{"accountId":"reader","messageIds":["18f3a2b4c5d6e7f8","18f3a2b4c5d6dead"],"outputDir":"/downloads/bulk"}"#)?
+        assert !reply.is_error
+        assert mcpg.testkit.compact(reply) == r#"{"savedFiles":[{"messageId":"18f3a2b4c5d6e7f8","filename":"18f3a2b4_invoice-2024-06.pdf","path":"/downloads/bulk/18f3a2b4_invoice-2024-06.pdf","mimeType":"application/pdf","size":48213},{"messageId":"18f3a2b4c5d6e7f8","filename":"18f3a2b4_logo_2024.png","path":"/downloads/bulk/18f3a2b4_logo_2024.png","mimeType":"image/png","size":911}],"totalFiles":2,"outputDir":"/downloads/bulk","errors":[{"messageId":"18f3a2b4c5d6e7f8","error":"Failed to download attachment: Backend Error"},{"messageId":"18f3a2b4c5d6dead","error":"Failed to list attachments: Requested entity was not found."}]}"#
+        assert std.sys.Fs.read("/downloads/bulk/18f3a2b4_invoice-2024-06.pdf")? == std.bytes.of_str("%PDF-1.4\n")
+        assert std.sys.Fs.exists("/downloads/bulk/18f3a2b4_logo_2024.png")?
+    }
+}
+
+test "a bulk download uses the given prefix and leaves out errors when there are none" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/messages/abc", 200, r#"{"id":"abc","threadId":"t","payload":{"parts":[{"filename":"notes.txt","mimeType":"text/plain","body":{"attachmentId":"A1","size":5}}]}}"#)
+        http.ClientStubCtrl.on_get("$PATH/messages/abc/attachments/A1", 200, r#"{"data":"aGVsbG8"}"#)
+        http.ClientStubCtrl.on_get("$PATH/messages/empty", 200, r#"{"id":"empty","threadId":"t"}"#)
+        let reply = run_tool("gmail_bulk_save_attachments", r#"{"accountId":"reader","messageIds":["abc","empty"],"outputDir":"/downloads","filenamePrefix":"june"}"#)?
+        assert reply.text == "{\n  \"savedFiles\": [\n    {\n      \"messageId\": \"abc\",\n      \"filename\": \"june_notes.txt\",\n      \"path\": \"/downloads/june_notes.txt\",\n      \"mimeType\": \"text/plain\",\n      \"size\": 5\n    }\n  ],\n  \"totalFiles\": 1,\n  \"outputDir\": \"/downloads\"\n}"
+        assert std.sys.Fs.read("/downloads/june_notes.txt")? == std.bytes.of_str("hello")
+    }
+}
+
+test "a bulk download needs between one and fifty message ids" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let none = run_tool("gmail_bulk_save_attachments", r#"{"accountId":"reader","messageIds":[],"outputDir":"/downloads"}"#)?
+        assert none.is_error && mcpg.testkit.compact(none) == r#"{"code":"VALIDATION_ERROR","message":"messageIds must contain at least one message ID"}"#
+        let ids: Vec<str> = []
+        for n in 0..51 { ids.push("m$n") }
+        let args = mcpg.j.compact(mcpg.j.obj([("accountId", mcpg.j.s("reader")), ("messageIds", mcpg.j.strs(ids)), ("outputDir", mcpg.j.s("/downloads"))]))
+        let many = run_tool("gmail_bulk_save_attachments", args)?
+        assert many.is_error && mcpg.testkit.compact(many) == r#"{"code":"VALIDATION_ERROR","message":"Maximum 50 messages per bulk download"}"#
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

@@ -1,0 +1,181 @@
+namespace mcpg.gmail
+
+test "creating a draft posts the MIME message and returns the draft ids" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/drafts", 200, r#"{"id":"r-7781203345","message":{"id":"18f3a2b4c5d6aaaa","threadId":"18f3a2b4c5d6aaaa","labelIds":["DRAFT"]}}"#)
+        let reply = run_tool("gmail_create_draft", r#"{"accountId":"work","to":"meera.iyer@example.org","subject":"Thursday planning","body":"Hi Meera,\n\nRoom 4 at 10?\nPriya"}"#)?
+        assert reply.text == "{\n  \"success\": true,\n  \"message\": \"Draft created successfully\",\n  \"draft\": {\n    \"id\": \"r-7781203345\",\n    \"messageId\": \"18f3a2b4c5d6aaaa\",\n    \"threadId\": \"18f3a2b4c5d6aaaa\"\n  }\n}"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].method == http.Method.Post && sent[0].url == "$API/drafts"
+        assert sent[0].headers.get("content-type") == .Some("application/json")
+        assert sent[0].headers.get("authorization") == .Some("Bearer token-acct-priya")
+        assert mcpg.j.keys(mcpg.j.get(std.json.Value.parse(mcpg.testkit.body_text(sent[0]))?, "message") ?? mcpg.j.null()) == ["raw"]
+        let mime = mime_of(sent[0])?
+        assert mime.starts_with("To: meera.iyer@example.org\r\nSubject: Thursday planning\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"")
+        assert mime.contains("\r\n\r\nHi Meera,\r\n\r\nRoom 4 at 10?\r\nPriya\r\n")
+        assert mime.contains("<p>Hi Meera,</p>\r\n<p>Room 4 at 10?<br>Priya</p>")
+    }
+}
+
+test "a draft carries cc, bcc, threading headers and the thread id; empty ones are left out" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/drafts", 200, r#"{"id":"r-7781203346"}"#)
+        let reply = run_tool("gmail_create_draft", r#"{"accountId":"work","to":"meera.iyer@example.org","subject":"Re: Thursday planning","body":"<p>Works.</p>","cc":"dev.leads@example.org","bcc":"","threadId":"18f3a2b4c5d60000","inReplyTo":"<CAF1x9k@mail.example.org>","references":"<CAF1x9a@mail.example.org> <CAF1x9k@mail.example.org>","bodyFormat":"html"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"success":true,"message":"Draft created successfully","draft":{"id":"r-7781203346"}}"#
+        let sent = http.ClientStubCtrl.requests()
+        let message = mcpg.j.get(std.json.Value.parse(mcpg.testkit.body_text(sent[0]))?, "message") ?? mcpg.j.null()
+        assert mcpg.j.get_str(message, "threadId") == .Some("18f3a2b4c5d60000")
+        assert mime_of(sent[0])? == "To: meera.iyer@example.org\r\nCc: dev.leads@example.org\r\nSubject: Re: Thursday planning\r\nIn-Reply-To: <CAF1x9k@mail.example.org>\r\nReferences: <CAF1x9a@mail.example.org> <CAF1x9k@mail.example.org>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<p>Works.</p>"
+    }
+}
+
+test "a non-ASCII subject is RFC 2047 encoded on create and on update" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/drafts", 200, r#"{"id":"r-1"}"#)
+        http.ClientStubCtrl.on_put("$PATH/drafts/r-1", 200, r#"{"id":"r-1","message":{"id":"18f3a2b4c5d6bbbb","threadId":"18f3a2b4c5d60000"}}"#)
+        let _ = run_tool("gmail_create_draft", r#"{"accountId":"work","to":"meera.iyer@example.org","subject":"Budget — “final”","body":"See below."}"#)?
+        let updated = run_tool("gmail_update_draft", r#"{"accountId":"work","draftId":"r-1","to":"meera.iyer@example.org","subject":"Budget — “final v2”","body":"See below.","threadId":"18f3a2b4c5d60000"}"#)?
+        assert mcpg.testkit.compact(updated) == r#"{"success":true,"message":"Draft updated successfully","draft":{"id":"r-1","messageId":"18f3a2b4c5d6bbbb","threadId":"18f3a2b4c5d60000"}}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert mime_of(sent[0])?.contains("Subject: =?UTF-8?B?${mcpg.files.base64("Budget — “final”")}?=\r\n")
+        assert sent[1].method == http.Method.Put && sent[1].url == "$API/drafts/r-1"
+        assert mime_of(sent[1])?.contains("Subject: =?UTF-8?B?${mcpg.files.base64("Budget — “final v2”")}?=\r\n")
+        let message = mcpg.j.get(std.json.Value.parse(mcpg.testkit.body_text(sent[1]))?, "message") ?? mcpg.j.null()
+        assert mcpg.j.keys(message) == ["raw", "threadId"]
+    }
+}
+
+test "a draft preview shows ids, labels, snippet, headers and the decoded body" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let draft = r#"{"id":"r-7781203345","message":{"id":"18f3a2b4c5d6aaaa","threadId":"18f3a2b4c5d6aaaa","labelIds":["DRAFT"],"snippet":"Room 4 at 10?","payload":{"mimeType":"text/plain","headers":[{"name":"To","value":"meera.iyer@example.org"},{"name":"Cc","value":"dev.leads@example.org"},{"name":"Subject","value":"Thursday planning"}],"body":{"size":13,"data":"@B@"}}}}"#.replace("@B@", mcpg.files.base64url("Room 4 at 10?"))
+        http.ClientStubCtrl.on_get("$PATH/drafts/r-7781203345", 200, draft)
+        let reply = run_tool("gmail_get_draft", r#"{"accountId":"work","draftId":"r-7781203345"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"id":"r-7781203345","message":{"id":"18f3a2b4c5d6aaaa","threadId":"18f3a2b4c5d6aaaa","labelIds":["DRAFT"],"snippet":"Room 4 at 10?","to":"meera.iyer@example.org","cc":"dev.leads@example.org","subject":"Thursday planning","body":"Room 4 at 10?"}}"#
+        assert http.ClientStubCtrl.requests()[0].url == "$API/drafts/r-7781203345?format=full"
+    }
+}
+
+test "a draft with no message previews as an empty message" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/drafts/r-2", 200, r#"{"id":"r-2"}"#)
+        assert mcpg.testkit.compact(run_tool("gmail_get_draft", r#"{"accountId":"work","draftId":"r-2"}"#)?) == r#"{"id":"r-2","message":{}}"#
+    }
+}
+
+test "sending a draft needs confirm: true, and nothing is sent without it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let refused = run_tool("gmail_send_draft", r#"{"accountId":"work","draftId":"r-7781203345","confirm":false}"#)?
+        assert refused.is_error
+        assert refused.text == "{\n  \"code\": \"CONFIRMATION_REQUIRED\",\n  \"message\": \"Confirmation required. Set confirm: true to send this email.\",\n  \"details\": {\n    \"operation\": \"send this email\",\n    \"hint\": \"Review the draft using gmail_get_draft first, then call gmail_send_draft with confirm: true\"\n  }\n}"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a confirmed send posts the draft id and returns the sent message" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/drafts/send", 200, r#"{"id":"18f3a2b4c5d6cccc","threadId":"18f3a2b4c5d60000","labelIds":["SENT"]}"#)
+        let reply = run_tool("gmail_send_draft", r#"{"accountId":"work","draftId":"r-7781203345","confirm":true}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"success":true,"message":"Email sent successfully","sentMessage":{"id":"18f3a2b4c5d6cccc","threadId":"18f3a2b4c5d60000","labelIds":["SENT"]}}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == http.Method.Post && sent[0].url == "$API/drafts/send"
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"id":"r-7781203345"}"#
+    }
+}
+
+test "a failed send is reported, not swallowed" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/drafts/send", 404, r#"{"error":{"code":404,"message":"Requested entity was not found."}}"#)
+        let reply = run_tool("gmail_send_draft", r#"{"accountId":"work","draftId":"r-gone","confirm":true}"#)?
+        assert reply.is_error && mcpg.testkit.code_of(reply) == "MESSAGE_NOT_FOUND"
+    }
+}
+
+test "deleting a draft sends a DELETE and reports success" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_delete("$PATH/drafts/r-7781203345", 204, "")
+        let reply = run_tool("gmail_delete_draft", r#"{"accountId":"work","draftId":"r-7781203345"}"#)?
+        assert reply.text == "{\n  \"success\": true,\n  \"message\": \"Draft deleted successfully\"\n}"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == http.Method.Delete && sent[0].url == "$API/drafts/r-7781203345"
+    }
+}
+
+test "a reply is saved as a draft in the thread with its threading headers" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/drafts", 200, r#"{"id":"r-9","message":{"id":"18f3a2b4c5d6dddd","threadId":"18f3a2b4c5d60000"}}"#)
+        let reply = run_tool("gmail_reply_in_thread", r#"{"accountId":"work","threadId":"18f3a2b4c5d60000","to":"meera.iyer@example.org","subject":"Re: Thursday planning","body":"<b>Yes</b>","inReplyTo":"<CAF1x9k@mail.example.org>","references":"<CAF1x9k@mail.example.org>","cc":"dev.leads@example.org","bodyFormat":"html"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"success":true,"message":"Reply draft created","draft":{"id":"r-9","messageId":"18f3a2b4c5d6dddd","threadId":"18f3a2b4c5d60000"}}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        let message = mcpg.j.get(std.json.Value.parse(mcpg.testkit.body_text(sent[0]))?, "message") ?? mcpg.j.null()
+        assert mcpg.j.get_str(message, "threadId") == .Some("18f3a2b4c5d60000")
+        assert mime_of(sent[0])? == "To: meera.iyer@example.org\r\nCc: dev.leads@example.org\r\nSubject: Re: Thursday planning\r\nIn-Reply-To: <CAF1x9k@mail.example.org>\r\nReferences: <CAF1x9k@mail.example.org>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<b>Yes</b>"
+    }
+}
+
+test "sendImmediately without confirm keeps the draft and names it in the refusal" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/drafts", 200, r#"{"id":"r-9","message":{"id":"18f3a2b4c5d6dddd","threadId":"18f3a2b4c5d60000"}}"#)
+        let reply = run_tool("gmail_reply_in_thread", r#"{"accountId":"work","threadId":"18f3a2b4c5d60000","to":"meera.iyer@example.org","subject":"Re: Thursday planning","body":"Yes","inReplyTo":"<CAF1x9k@mail.example.org>","references":"<CAF1x9k@mail.example.org>","sendImmediately":true}"#)?
+        assert reply.is_error
+        assert mcpg.testkit.compact(reply) == r#"{"code":"CONFIRMATION_REQUIRED","message":"Confirmation required. Set confirm: true to send immediately.","details":{"operation":"send immediately","hint":"Draft was created but not sent. Use gmail_send_draft with confirm: true to send it.","draft":{"id":"r-9","messageId":"18f3a2b4c5d6dddd","threadId":"18f3a2b4c5d60000"}}}"#
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "sendImmediately with confirm creates the draft and then sends it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/drafts", 200, r#"{"id":"r-9","message":{"id":"18f3a2b4c5d6dddd","threadId":"18f3a2b4c5d60000"}}"#)
+        http.ClientStubCtrl.on_post("$PATH/drafts/send", 200, r#"{"id":"18f3a2b4c5d6eeee","threadId":"18f3a2b4c5d60000"}"#)
+        let reply = run_tool("gmail_reply_in_thread", r#"{"accountId":"work","threadId":"18f3a2b4c5d60000","to":"meera.iyer@example.org","subject":"Re: Thursday planning","body":"Yes","inReplyTo":"<CAF1x9k@mail.example.org>","references":"<CAF1x9k@mail.example.org>","sendImmediately":true,"confirm":true}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"success":true,"message":"Reply sent successfully","sentMessage":{"id":"18f3a2b4c5d6eeee","threadId":"18f3a2b4c5d60000"}}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2 && sent[1].url == "$API/drafts/send" && mcpg.testkit.body_text(sent[1]) == r#"{"id":"r-9"}"#
+    }
+}
+
+test "a draft with attachments reads files or takes base64, and builds a multipart message" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        std.sys.Fs.make_dir_all("/work/reports")?
+        std.sys.Fs.write("/work/reports/q3-summary.csv", std.bytes.of_str("region,revenue\nsouth,4200\n"))?
+        http.ClientStubCtrl.on_post("$PATH/drafts", 200, r#"{"id":"r-12","message":{"id":"18f3a2b4c5d6ffff","threadId":"18f3a2b4c5d60000"}}"#)
+        let reply = run_tool("gmail_create_draft_with_attachment", r#"{"accountId":"work","to":"meera.iyer@example.org","subject":"Q3 numbers","body":"Both files attached.","threadId":"18f3a2b4c5d60000","attachments":[{"filename":"q3-summary.csv","mimeType":"text/csv","filePath":"/work/reports/q3-summary.csv"},{"filename":"note.txt","mimeType":"text/plain","data":"aGVsbG8="}]}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"success":true,"message":"Draft created with 2 attachment(s)","draft":{"id":"r-12","messageId":"18f3a2b4c5d6ffff","threadId":"18f3a2b4c5d60000"}}"#
+        let sent = http.ClientStubCtrl.requests()
+        let message = mcpg.j.get(std.json.Value.parse(mcpg.testkit.body_text(sent[0]))?, "message") ?? mcpg.j.null()
+        assert mcpg.j.get_str(message, "threadId") == .Some("18f3a2b4c5d60000")
+        let mime = mime_of(sent[0])?
+        assert mime.contains("Content-Type: multipart/mixed; boundary=\"")
+        assert mime.contains("Content-Type: text/csv; name=\"q3-summary.csv\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"q3-summary.csv\"\r\n\r\n${mcpg.files.base64("region,revenue\nsouth,4200\n")}\r\n")
+        assert mime.contains("Content-Disposition: attachment; filename=\"note.txt\"\r\n\r\naGVsbG8=\r\n")
+    }
+}
+
+test "an attachment must name exactly one source, and an unreadable file is refused" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let both = run_tool("gmail_create_draft_with_attachment", r#"{"accountId":"work","to":"meera.iyer@example.org","subject":"s","body":"b","attachments":[{"filename":"plan.pdf","mimeType":"application/pdf","data":"JVBERg==","filePath":"/work/plan.pdf"}]}"#)?
+        assert both.is_error
+        assert both.text == "{\n  \"code\": \"VALIDATION_ERROR\",\n  \"message\": \"Attachment \\\"plan.pdf\\\": provide either \\\"data\\\" or \\\"filePath\\\", not both\"\n}"
+        let neither = run_tool("gmail_create_draft_with_attachment", r#"{"accountId":"work","to":"meera.iyer@example.org","subject":"s","body":"b","attachments":[{"filename":"plan.pdf","mimeType":"application/pdf"}]}"#)?
+        assert mcpg.testkit.compact(neither) == r#"{"code":"VALIDATION_ERROR","message":"Attachment \"plan.pdf\": must provide either \"data\" or \"filePath\""}"#
+        let missing = run_tool("gmail_create_draft_with_attachment", r#"{"accountId":"work","to":"meera.iyer@example.org","subject":"s","body":"b","attachments":[{"filename":"plan.pdf","mimeType":"application/pdf","filePath":"/work/none.pdf"}]}"#)?
+        assert mcpg.testkit.compact(missing) == r#"{"code":"VALIDATION_ERROR","message":"File not found: /work/none.pdf"}"#
+        let escape = run_tool("gmail_create_draft_with_attachment", r#"{"accountId":"work","to":"meera.iyer@example.org","subject":"s","body":"b","attachments":[{"filename":"plan.pdf","mimeType":"application/pdf","filePath":"/work/../etc/hosts"}]}"#)?
+        assert mcpg.testkit.compact(escape) == r#"{"code":"VALIDATION_ERROR","message":"File path must not contain \"..\" path segments"}"#
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

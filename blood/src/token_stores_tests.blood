@@ -1,0 +1,120 @@
+namespace mcpg.stores
+
+priv fn salt() -> Vec<u8> { Vec.filled(32, 7) }
+
+priv fn nonce() -> Vec<u8> { Vec.filled(12, 9) }
+
+test "an encrypted token decrypts with the same passphrase only" {
+    let sealed = encrypt(r#"{"accountId":"id-1"}"#, "correct horse", salt(), nonce())?
+    assert sealed.split(":").len() == 4
+    assert !sealed.contains("accountId")
+    assert decrypt(sealed, "correct horse")? == r#"{"accountId":"id-1"}"#
+    let wrong = try decrypt(sealed, "battery staple")
+    assert wrong == .Err(mcpg.Failure { message: "Could not decrypt the token" })
+}
+
+test "a damaged file is refused with a reason" {
+    assert (try decrypt("not-a-token", "p")) == .Err(mcpg.Failure { message: "Invalid encrypted data format" })
+    assert (try decrypt("a:b:c:*", "p")) == .Err(mcpg.Failure { message: "Invalid encrypted data format" })
+}
+
+/// A token file written by the TypeScript server (Node's crypto, 16-byte nonce).
+priv const TYPESCRIPT_FILE: str = "vqCuGk4O6KMv/j21mS0r4nIUJiVsp0Z+C+uBrpvSxZs=:SojS6OV3I3UwALcqDaiWlQ==:8KiH9KLYGKsmopW5hXP3gQ==:f9AQ7o8hf5fTJVX0ahrUtLQVdfD50z+owIgAWOloAQb/VaPERczHF94RdXAl0Q7uhM4EVlMB1ljBs+IeAoROiH3wLjyBtN2kNkWdUoZmDp3Mqc661b8ZXWfyh6C1N5gaUR4cJmzXDxvzAvK1xx4pNwKdekQ57N2VHo/KY4oNFpXQNaglqUFqdxoJOvFeIWfmCYRt9gwYKJZBcQLiYFBG/PMyNWPX9msosR/mn1mra9rHwmw1gXgGo/4D3Q4SvAv0TiGHbXsFuxQN17Pd/neRGi8e7xH/AOHoJjE="
+
+test "a token file the TypeScript server wrote is read, and only with its passphrase" {
+    let plain = decrypt(TYPESCRIPT_FILE, "correct horse")?
+    assert plain == r#"{"accountId":"6f1d2c3b-4a59-4e68-9b7a-0c1d2e3f4a5b","token":{"accessToken":"ya29.a0AfB_legacy","refreshToken":"1//0gLegacyRefresh","expiresAt":1798114396726,"scopes":["https://www.googleapis.com/auth/gmail.readonly"]}}"#
+    assert (try decrypt(TYPESCRIPT_FILE, "battery staple")) == .Err(mcpg.Failure { message: "Could not decrypt the token" })
+}
+
+test "the file store loads a TypeScript-written file for its own account" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, mcpg.Tokens.File("/tokens", "correct horse") } {
+        std.sys.Fs.make_dir_all("/tokens")?
+        std.sys.write_text(file_path("/tokens", "6f1d2c3b-4a59-4e68-9b7a-0c1d2e3f4a5b"), TYPESCRIPT_FILE)?
+        let token = mcpg.Tokens.load("6f1d2c3b-4a59-4e68-9b7a-0c1d2e3f4a5b")? ?? mcpg.TokenData { access_token: "", refresh_token: "", expires_at: 0 }
+        assert token.access_token == "ya29.a0AfB_legacy" && token.refresh_token == "1//0gLegacyRefresh" && token.expires_at == 1798114396726
+    }
+}
+
+test "token files are named by a hash of the account ID" {
+    assert file_path("/home/asha/.config/mcp-google/tokens", "3f2b0c9e-1d4a-4b7e-9a51-6c0d2e8f7a13") == "/home/asha/.config/mcp-google/tokens/token-${std.enc.hex_str(std.crypto.sha256("3f2b0c9e-1d4a-4b7e-9a51-6c0d2e8f7a13"))[0..16]}.enc"
+    assert file_path("/t", "a") == "/t/token-ca978112ca1bbdca.enc"
+}
+
+test "the file store saves, loads and removes a token, and ignores another account's file" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, mcpg.Tokens.File("/tokens", "correct horse") } {
+        let token = mcpg.TokenData { access_token: "ya29.a0Af", refresh_token: "1//0gRefresh", expires_at: 1798114396726, scopes: ["https://www.googleapis.com/auth/gmail.readonly"] }
+        assert mcpg.Tokens.kind() == "encrypted-file"
+        assert mcpg.Tokens.load("id-1")? == .None
+        mcpg.Tokens.save("id-1", token)?
+        assert mcpg.Tokens.load("id-1")? == .Some(token.clone())
+        assert !std.sys.Fs.read_text(file_path("/tokens", "id-1"))?.contains("ya29")
+        std.sys.Fs.write(file_path("/tokens", "id-2"), std.sys.Fs.read(file_path("/tokens", "id-1"))?)?
+        assert mcpg.Tokens.load("id-2")? == .None
+        mcpg.Tokens.remove("id-1")?
+        mcpg.Tokens.remove("id-1")?
+        assert mcpg.Tokens.load("id-1")? == .None
+    }
+}
+
+test "a file written with another passphrase reads as no token" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { mcpg.Tokens.File("/tokens", "first") } {
+            mcpg.Tokens.save("id-1", mcpg.TokenData { access_token: "a", refresh_token: "r", expires_at: 1 })?
+        }
+        provide { mcpg.Tokens.File("/tokens", "second") } {
+            assert mcpg.Tokens.load("id-1")? == .None
+        }
+    }
+}
+
+test "the default passphrase names the machine and the user" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("asha-laptop")
+        std.sys.Env.Test.set("USER", "asha")
+        assert default_passphrase() == "mcp-google-asha-laptop-asha"
+    }
+}
+
+test "the keychain counts as usable only when a missing entry is reported as missing" {
+    assert probe_means_available(true, 0, "")
+    assert probe_means_available(true, 44, "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.")
+    assert !probe_means_available(true, 36, "security: SecKeychainSearchCopyNext: User interaction is not allowed.")
+    assert probe_means_available(false, 1, "")
+    assert !probe_means_available(false, 1, "secret-tool: Cannot autolaunch D-Bus without X11 $$DISPLAY\n")
+    assert !probe_means_available(false, 127, "")
+}
+
+test "the first save creates the config directory above the token directory" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, mcpg.Tokens.File("/home/asha/.config/mcp-google/tokens", "correct horse") } {
+        mcpg.Tokens.save("id-1", mcpg.TokenData { access_token: "a", refresh_token: "r", expires_at: 1 })?
+        assert mcpg.Tokens.load("id-1")? is .Some(_)
+    }
+}
+
+test "a keychain line that would be split is refused before it is sent" {
+    assert keychain_line_fits("add-generic-password -U -s mcp-google -a id -X 7b7d\n")
+    let long = ""
+    for _ in 0..4096 { long.push("a") }
+    assert !keychain_line_fits(long)
+}
+
+/// Runs against the real system keychain, under its own service name, and only when
+/// `MCP_GOOGLE_TEST_KEYCHAIN` is set: `MCP_GOOGLE_TEST_KEYCHAIN=1 blood test -k keychain`.
+test "the real keychain saves, replaces, reads back and removes a secret" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        if (std.sys.Env.var("MCP_GOOGLE_TEST_KEYCHAIN") ?? "") != "" {
+            let service = "mcp-google-selftest"
+            let secret = mcpg.j.compact(mcpg.TokenData { access_token: "ya29.selftest-not-a-real-token", refresh_token: "1//selftest", expires_at: 1798114396726, scopes: ["https://www.googleapis.com/auth/gmail.readonly"] }.to_value())
+            keychain_remove(service, "selftest-account")?
+            assert keychain_get(service, "selftest-account")? == .None
+            keychain_set(service, "selftest-account", secret)?
+            assert keychain_get(service, "selftest-account")? == .Some(secret.clone())
+            keychain_set(service, "selftest-account", "{\"replaced\":true}")?
+            assert keychain_get(service, "selftest-account")? == .Some("{\"replaced\":true}")
+            keychain_remove(service, "selftest-account")?
+            assert keychain_get(service, "selftest-account")? == .None
+            assert keychain_available()
+        }
+    }
+}

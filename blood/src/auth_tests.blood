@@ -1,0 +1,64 @@
+namespace mcpg.auth
+
+priv fn seed(expires_at: u64) needs { std.sys.Env, std.sys.Fs, mcpg.Tokens } fails { mcpg.Failure } {
+    mcpg.config.save(mcpg.config.Config { accounts: [
+        mcpg.Account { id: "id-1", email: "asha@example.org", alias: .Some("work"), scopes: mcpg.caps.scopes_for(["mail:read"]), added_at: "2026-01-02T03:04:05.006Z" },
+    ] })?
+    mcpg.Tokens.save("id-1", mcpg.TokenData { access_token: "old-token", refresh_token: "refresh-1", expires_at, scopes: ["s1"] })?
+}
+
+test "a fresh token is used as it is and the account is marked used" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/c.json")
+        seed(10_000_000)?
+        assert access_token("work")? == "old-token"
+        assert http.ClientStubCtrl.request_count() == 0
+        assert (mcpg.accounts.resolve("id-1")? ?? mcpg.Account { id: "", email: "" }).last_used_at == .Some("1970-01-01T00:00:00.000Z")
+    }
+}
+
+test "a token within five minutes of expiry is refreshed and stored" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/c.json")
+        std.sys.Env.Test.set("GOOGLE_CLIENT_ID", "cid")
+        std.sys.Env.Test.set("GOOGLE_CLIENT_SECRET", "csecret")
+        seed(299_999)?
+        http.ClientStubCtrl.on_post("/token", 200, r#"{"access_token":"new-token","expires_in":3599,"scope":"s1","token_type":"Bearer"}"#)
+        assert access_token("asha@example.org")? == "new-token"
+        let stored = mcpg.Tokens.load("id-1")? ?? mcpg.TokenData { access_token: "", refresh_token: "", expires_at: 0 }
+        assert stored == mcpg.TokenData { access_token: "new-token", refresh_token: "refresh-1", expires_at: 3_599_000, scopes: ["s1"] }
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == "https://oauth2.googleapis.com/token"
+    }
+}
+
+test "an account with no stored token fails by name" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/c.json")
+        let outcome = try access_token("ghost")
+        assert outcome == .Err(mcpg.Failure { message: "No token found for account ghost" })
+    }
+}
+
+test "a refused refresh reports Google's reason" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/c.json")
+        seed(0)?
+        http.ClientStubCtrl.on_post("/token", 400, r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#)
+        let outcome = try access_token("work")
+        assert outcome == .Err(mcpg.Failure { message: "invalid_grant", status: 400 })
+    }
+}
+
+test "removing an account revokes its token, forgets it and drops the record, even if Google refuses" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("MCP_GOOGLE_CONFIG_PATH", "/c.json")
+        seed(10_000_000)?
+        http.ClientStubCtrl.on_post("/revoke", 400, r#"{"error":"invalid_token"}"#)
+        assert remove_account("id-1")?
+        assert mcpg.Tokens.load("id-1")? == .None
+        assert mcpg.accounts.list()?.len() == 0
+        assert !remove_account("id-1")?
+        assert http.ClientStubCtrl.requests()[0].url == "https://oauth2.googleapis.com/revoke?token=old-token"
+    }
+}

@@ -1,0 +1,13 @@
+/// What the server remembers between requests.
+namespace mcpg
+
+pub struct State {
+    pub flow: mcpg.oauth.Flow
+    pub cache: mcpg.cache.Stats
+    /// When the server started, for `google_version` in a development build.
+    pub started_at: str = ""
+}
+
+pub fn State.new() -> State needs { std.sys.Clock } {
+    State { flow: mcpg.oauth.Flow {}, cache: mcpg.cache.Stats {}, started_at: mcpg.accounts.now_iso() }
+}

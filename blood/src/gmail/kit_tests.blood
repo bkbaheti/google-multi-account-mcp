@@ -1,0 +1,32 @@
+/// Helpers for the Gmail tool tests.
+namespace mcpg.gmail
+
+priv const API: str = "https://gmail.googleapis.com/gmail/v1/users/me"
+priv const PATH: str = "/gmail/v1/users/me"
+
+/// Two accounts: `work` holds full mail and settings, `reader` only reads.
+priv fn setup() needs { std.sys.Env.TestControl, std.sys.Env, std.sys.Fs, mcpg.Tokens } fails { mcpg.Failure } {
+    mcpg.testkit.use_memory_config()
+    mcpg.testkit.add_account("acct-priya", "priya.nair@example.org", .Some("work"), ["mail:modify", "mail:settings"])?
+    mcpg.testkit.add_account("acct-arjun", "arjun.mehta@example.org", .Some("reader"), ["mail:read"])?
+}
+
+/// Runs a tool with JSON arguments. An unknown tool name gives an empty error reply.
+priv fn run_tool(name: str, args: str) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } fails { std.json.Bad } {
+    call(name, std.json.Value.parse(args)?) ?? mcpg.Reply { text: "", is_error: true }
+}
+
+/// The MIME text inside a draft request's `message.raw`.
+priv fn mime_of(req: http.ClientRequest) -> str fails { std.json.Bad } {
+    let body = std.json.Value.parse(mcpg.testkit.body_text(req))?
+    let message = mcpg.j.get(body, "message") ?? mcpg.j.null()
+    std.text.from_utf8_lossy(mcpg.files.base64_decode(mcpg.j.text(message, "raw")) ?? [])
+}
+
+/// A message as Gmail returns it, with a plain-text and an HTML part.
+priv fn planning_message(id: str) -> str {
+    r#"{"id":"@ID@","threadId":"18f3a2b4c5d60000","labelIds":["INBOX","UNREAD"],"snippet":"Agenda for Thursday","internalDate":"1718000000000","sizeEstimate":2048,"historyId":"99","payload":{"partId":"","mimeType":"multipart/alternative","filename":"","headers":[{"name":"From","value":"Meera Iyer <meera.iyer@example.org>"},{"name":"to","value":"priya.nair@example.org"},{"name":"CC","value":"dev.leads@example.org"},{"name":"Subject","value":"Thursday planning"},{"name":"Date","value":"Mon, 10 Jun 2024 09:15:00 +0530"},{"name":"Message-ID","value":"<CAF1x9k@mail.example.org>"},{"name":"References","value":"<CAF1x9a@mail.example.org>"}],"body":{"size":0},"parts":[{"partId":"0","mimeType":"text/plain","filename":"","body":{"size":19,"data":"@TEXT@"}},{"partId":"1","mimeType":"text/html","filename":"","body":{"size":26,"data":"@HTML@"}}]}}"#
+        .replace("@ID@", id)
+        .replace("@TEXT@", mcpg.files.base64url("Agenda for Thursday"))
+        .replace("@HTML@", mcpg.files.base64url("<p>Agenda for Thursday</p>"))
+}

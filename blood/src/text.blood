@@ -1,0 +1,65 @@
+/// Text helpers the standard library does not name the way JavaScript did.
+namespace mcpg.text
+
+/// ASCII lower-casing; other characters stay as they are.
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for n in 0..s.len() {
+        let c = s.byte(n)
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn three(n: u64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
+
+/// A wall-clock time in nanoseconds since 1970 as `toISOString` prints it:
+/// `2026-12-24T12:06:36.726Z`, always with three millisecond digits.
+pub fn iso_ms(ns: i64) -> str {
+    let ms = ns / 1_000_000
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: (ms / 1000) * 1_000_000_000 })
+    let millis = (ms % 1000).to_u64()
+    "${whole[0..(whole.len() - 1)]}.${three(millis)}Z"
+}
+
+/// A JSON number as JavaScript prints it in a template string: whole numbers without a
+/// fraction, anything else as written.
+pub fn js_number(v: std.json.Value) -> str {
+    if v.as_i64() is .Some(whole) { return "$whole" }
+    match v {
+        .Number { value } => {
+            let parsed = v.as_f64() ?? 0.0
+            if parsed == parsed.to_i64().to_f64() { "${parsed.to_i64()}" } else { value.text.clone() }
+        },
+        _ => "",
+    }
+}
+
+/// A number as JavaScript prints it in a URL: a whole number has no fraction.
+pub fn number(x: f64) -> str {
+    if x == std.f64.floor(x) && x > -9.0e15 && x < 9.0e15 { "${x.to_i64()}" } else { "$x" }
+}
+
+/// `"true"` or `"false"`.
+pub fn bool_word(x: bool) -> str { if x { "true" } else { "false" } }
+
+/// The length of `text` in UTF-16 code units, as JavaScript's `length` counts it.
+pub fn utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c > 0xFFFF { 2 } else { 1 } }
+    n
+}
+
+/// The first `units` UTF-16 code units of `text`. A character that would be cut in half is
+/// left out.
+pub fn utf16_prefix(text: str, units: u64) -> str {
+    let taken: u64 = 0
+    let bytes: u64 = 0
+    for c in text.chars() {
+        let width: u64 = if c > 0xFFFF { 2 } else { 1 }
+        if taken + width > units { break }
+        taken += width
+        bytes += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    text[0..bytes].clone()
+}

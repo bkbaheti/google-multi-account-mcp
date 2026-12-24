@@ -1,0 +1,167 @@
+/// The guided workflows offered as MCP prompts.
+namespace mcpg.prompts
+
+/// One prompt argument as `prompts/list` shows it. `kind` is the JSON type the value must
+/// have; `options` restricts a string to a fixed set.
+pub struct Arg {
+    pub name: str
+    pub description: str
+    pub required: bool = true
+    pub kind: str = "string"
+    pub options: Vec<str> = []
+}
+
+pub struct Prompt {
+    pub name: str
+    pub title: str
+    pub description: str
+    pub args: Vec<Arg>
+}
+
+priv fn account_arg(description: str) -> Arg { Arg { name: "accountId", description: description.clone() } }
+
+pub fn all() -> Vec<Prompt> {
+    [
+        Prompt {
+            name: "compose-email",
+            title: "Compose Email",
+            description: "Guided workflow for composing an email safely. Creates a draft, shows preview, and requires confirmation before sending.",
+            args: [
+                account_arg("The Google account ID, alias, or email"),
+                Arg { name: "to", description: "Recipient email address" },
+                Arg { name: "subject", description: "Email subject" },
+                Arg { name: "body", description: "Email body content" },
+            ],
+        },
+        Prompt {
+            name: "reply-to-email",
+            title: "Reply to Email",
+            description: "Guided workflow for replying to an existing email thread safely with proper threading.",
+            args: [
+                account_arg("The Google account ID"),
+                Arg { name: "messageId", description: "The message ID to reply to" },
+                Arg { name: "body", description: "Reply body content" },
+            ],
+        },
+        Prompt {
+            name: "review-drafts",
+            title: "Review Drafts",
+            description: "List all draft emails for an account and optionally send or delete them.",
+            args: [account_arg("The Google account ID")],
+        },
+        Prompt {
+            name: "summarize-thread",
+            title: "Summarize Email Thread",
+            description: "AI-assisted summarization of an email thread. Identifies main topic, key decisions, open questions, and action items.",
+            args: [
+                account_arg("The Google account ID"),
+                Arg { name: "threadId", description: "The thread ID to summarize" },
+            ],
+        },
+        Prompt {
+            name: "smart-reply",
+            title: "Smart Reply",
+            description: "Get AI-suggested replies based on email context. Offers multiple response options from brief to detailed.",
+            args: [
+                account_arg("The Google account ID"),
+                Arg { name: "messageId", description: "The message ID to reply to" },
+                Arg { name: "tone", description: "Preferred tone for the reply", required: false, options: ["professional", "friendly", "brief"] },
+            ],
+        },
+        Prompt {
+            name: "extract-action-items",
+            title: "Extract Action Items",
+            description: "Scan emails to find tasks, deadlines, and commitments. Returns structured list of action items.",
+            args: [
+                account_arg("The Google account ID"),
+                Arg { name: "query", description: "Optional search query to filter messages (default: recent unread)", required: false },
+                Arg { name: "maxMessages", description: "Maximum messages to analyze (default: 20)", required: false, kind: "number" },
+            ],
+        },
+        Prompt {
+            name: "categorize-emails",
+            title: "Categorize Emails",
+            description: "Analyze uncategorized emails and suggest appropriate labels based on content and sender patterns.",
+            args: [
+                account_arg("The Google account ID"),
+                Arg { name: "maxMessages", description: "Maximum messages to analyze (default: 25)", required: false, kind: "number" },
+                Arg { name: "applyAutomatically", description: "If true, apply labels after confirmation. If false, just show suggestions.", required: false, kind: "boolean" },
+            ],
+        },
+    ]
+}
+
+/// The prompt list as `prompts/list` returns it.
+pub fn list_value() -> std.json.Value {
+    let prompts: Vec<std.json.Value> = []
+    for p in all() {
+        let args: Vec<std.json.Value> = []
+        for a in p.args {
+            args.push(mcpg.j.obj([("name", mcpg.j.s(a.name)), ("description", mcpg.j.s(a.description)), ("required", mcpg.j.b(a.required))]))
+        }
+        prompts.push(mcpg.j.obj([
+            ("name", mcpg.j.s(p.name)),
+            ("title", mcpg.j.s(p.title)),
+            ("description", mcpg.j.s(p.description)),
+            ("arguments", mcpg.j.arr(args)),
+        ]))
+    }
+    mcpg.j.obj([("prompts", mcpg.j.arr(prompts))])
+}
+
+/// The JSON Schema a prompt's arguments must fit.
+pub fn schema(p: Prompt) -> std.json.Value {
+    let properties = std.json.object()
+    let required: Vec<str> = []
+    for a in p.args {
+        let property = std.json.object()
+        property.push("type", mcpg.j.s(a.kind))
+        if a.options.len() > 0 { property.push("enum", mcpg.j.strs(a.options)) }
+        properties.push(a.name, property.finish())
+        if a.required { required.push(a.name.clone()) }
+    }
+    mcpg.j.obj([("type", mcpg.j.s("object")), ("properties", properties.finish()), ("required", mcpg.j.strs(required))])
+}
+
+pub fn find(name: str) -> Option<Prompt> {
+    for p in all() {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// A count argument, or `fallback` when it is absent or zero.
+priv fn count(args: std.json.Value, key: str, fallback: str) -> str {
+    let .Some(given) = mcpg.j.get(args, key) else { return fallback.clone() }
+    if (given.as_f64() ?? 0.0) == 0.0 { return fallback.clone() }
+    mcpg.text.js_number(given)
+}
+
+/// The prompt's message text for valid arguments.
+pub fn render(name: str, args: std.json.Value) -> str {
+    let account = mcpg.j.text(args, "accountId")
+    match name {
+        "compose-email" => "Please help me send an email with these details:\n- From account: $account\n- To: ${mcpg.j.text(args, "to")}\n- Subject: ${mcpg.j.text(args, "subject")}\n- Body: ${mcpg.j.text(args, "body")}\n\nFollow this safe workflow:\n1. First, create a draft using gmail_create_draft\n2. Show me the draft preview using gmail_get_draft\n3. Ask for my confirmation before sending\n4. Only send with gmail_send_draft (confirm: true) after I approve",
+        "reply-to-email" => "Please help me reply to message ${mcpg.j.text(args, "messageId")} with account $account.\n\nMy reply: ${mcpg.j.text(args, "body")}\n\nFollow this safe workflow:\n1. First, fetch the original message using gmail_get_message to get:\n   - threadId\n   - Message-ID header (for In-Reply-To)\n   - Subject (prefix with Re: if not already)\n   - From address (to use as To in reply)\n2. Create a reply draft using gmail_reply_in_thread with proper headers\n3. Show me the draft preview using gmail_get_draft\n4. Ask for my confirmation before sending\n5. Only send after I approve",
+        "review-drafts" => "Please help me review my email drafts for account $account.\n\nFor each draft:\n1. Show the preview (to, subject, snippet)\n2. Ask what I want to do: send, edit, or delete\n3. For sending, always require my explicit confirmation",
+        "summarize-thread" => "Please summarize the email thread ${mcpg.j.text(args, "threadId")} from account $account.\n\nFollow this workflow:\n1. Fetch the full thread using gmail_get_thread with format \"full\"\n2. Analyze all messages in chronological order\n3. Provide a structured summary with:\n   - **Main Topic/Request**: What is this thread about?\n   - **Participants**: Who is involved and their roles\n   - **Timeline**: Key dates and when messages were sent\n   - **Key Decisions**: Any agreements or conclusions reached\n   - **Open Questions**: Unresolved items that need answers\n   - **Action Items**: Tasks mentioned with assignees and deadlines if stated\n\nBe concise but comprehensive. Focus on extracting actionable information.",
+        "smart-reply" => {
+            let tone = mcpg.j.text(args, "tone")
+            let tone_line = if tone != "" { "Use a $tone tone." } else { "Match the tone of the original message." }
+            "Help me reply to message ${mcpg.j.text(args, "messageId")} from account $account.\n\nFollow this workflow:\n1. Fetch the message using gmail_get_message with format \"full\"\n2. Also fetch the thread context using gmail_get_thread if it's part of a conversation\n3. Analyze:\n   - Sender's intent (question, request, FYI, complaint, etc.)\n   - Questions asked that need answers\n   - Action requested\n   - Urgency level\n4. $tone_line\n5. Suggest 2-3 reply options:\n   - **Brief**: Quick acknowledgment or short answer\n   - **Standard**: Complete response addressing all points\n   - **Detailed**: Comprehensive reply with additional context\n\nFor each option:\n- Show the suggested reply text\n- Explain when this response would be appropriate\n\nAfter I choose, create a draft using gmail_create_draft with proper threading headers.\nShow me the preview and ask for confirmation before any sending."
+        },
+        "extract-action-items" => {
+            let given = mcpg.j.text(args, "query")
+            let query = if given != "" { given } else { "is:unread newer_than:7d" }
+            let limit = count(args, "maxMessages", "20")
+            "Extract action items from my emails in account $account.\n\nFollow this workflow:\n1. Search for messages using gmail_search_messages with query: \"$query\" (limit: $limit)\n2. For each message, fetch full content with gmail_get_message\n3. Analyze each message for:\n   - Explicit requests (\"Can you...\", \"Please...\", \"I need you to...\")\n   - Deadlines mentioned (\"by Friday\", \"before the meeting\", specific dates)\n   - Commitments made by others that require follow-up\n   - Questions that need your response\n   - Meeting requests or scheduling needs\n\n4. Return a structured list of action items:\n\n| Task | Deadline | From | Priority | Message ID |\n|------|----------|------|----------|------------|\n| ... | ... | ... | High/Med/Low | ... |\n\n5. For each action item, explain:\n   - Why this is an action item\n   - Suggested next step\n\nGroup items by priority (High > Medium > Low) where:\n- High: Explicit deadline within 48 hours or urgent language\n- Medium: Clear request but flexible timing\n- Low: FYI items that may need future action"
+        },
+        "categorize-emails" => {
+            let limit = count(args, "maxMessages", "25")
+            let apply = mcpg.j.get_bool(args, "applyAutomatically") ?? false
+            let last_step = if apply { "After I confirm, apply the labels using gmail_modify_labels for each message." } else { "Show suggestions only - I'll apply labels manually." }
+            "Help me organize uncategorized emails in account $account.\n\nFollow this workflow:\n1. First, get my existing labels using gmail_list_labels\n2. Search for unlabeled messages: gmail_search_messages with query \"-has:userlabel newer_than:14d\" (limit: $limit)\n3. For each message, analyze:\n   - Sender domain (work vs personal vs commercial)\n   - Subject line patterns\n   - Content keywords\n   - Whether it's part of an ongoing thread\n   - Time sensitivity\n\n4. Suggest labels from my existing set. For each message show:\n\n   **From**: sender\n   **Subject**: subject\n   **Suggested Label**: [label name]\n   **Reason**: Brief explanation\n\n5. Group suggestions by label for bulk application.\n\n$last_step\n\nTips:\n- Prefer existing labels over suggesting new ones\n- Consider creating parent/child label structures if patterns emerge\n- Flag messages that don't fit any category for manual review"
+        },
+        _ => "",
+    }
+}

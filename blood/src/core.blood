@@ -1,0 +1,57 @@
+/// Shared shapes: what a tool returns, how a tool is described, and the failure a tool raises.
+namespace mcpg
+
+/// One text block for the client, as the TypeScript server's `successResponse` and
+/// `errorResponse` produced it.
+@derive(Eq, Show)
+pub struct Reply {
+    pub text: str
+    pub is_error: bool = false
+}
+
+/// A structured tool failure: `{ code, message, details? }`.
+@derive(Eq, Show)
+pub struct ToolError {
+    pub code: str
+    pub message: str
+    pub details: Option<std.json.Value> = .None
+}
+
+/// An unstructured failure: a message, and the HTTP status when a Google API call caused it.
+/// It plays the part a thrown JavaScript `Error` played in the TypeScript server.
+@derive(Eq, Show)
+pub struct Failure {
+    pub message: str
+    pub status: u64 = 0
+}
+
+/// A tool as `tools/list` shows it. `schema` is the JSON Schema text of its arguments.
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    pub schema: str
+}
+
+/// A tool result that pretty-prints `data`.
+pub fn ok(data: std.json.Value) -> Reply { Reply { text: mcpg.j.pretty(data) } }
+
+/// A tool result that is plain text.
+pub fn text(body: str) -> Reply { Reply { text: body.clone() } }
+
+pub fn ToolError.to_value(e: ToolError) -> std.json.Value {
+    let o = std.json.object()
+    o.push("code", mcpg.j.s(e.code))
+    o.push("message", mcpg.j.s(e.message))
+    if e.details is .Some(d) { o.push("details", d) }
+    o.finish()
+}
+
+/// The error reply for a structured failure.
+pub fn ToolError.reply(e: ToolError) -> Reply {
+    Reply { text: mcpg.j.pretty(e.to_value()), is_error: true }
+}
+
+/// The error reply for a bare `{ code, message }`.
+pub fn error_reply(code: str, message: str) -> Reply {
+    ToolError { code: code.clone(), message: message.clone() }.reply()
+}

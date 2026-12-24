@@ -1,0 +1,133 @@
+/// The program: an MCP server on standard input and output.
+namespace mcpg
+
+/// The poll token for standard input. Listener tokens are their descriptor plus one.
+priv const STDIN_TOKEN: u64 = 0
+
+/// How long one wait lasts while an authorization is pending, so its timeout is noticed.
+priv const TICK_NS: u64 = 1_000_000_000
+
+/// Handles every whole line in `inbox` and writes the replies. `false` once output is closed.
+priv fn drain(mut state: State, mut inbox: std.bytes.Bytes) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Process, mcpg.Tokens, http.Client } {
+    let total = inbox.len()
+    let open = true
+    let rest = loop (at: u64 = 0) {
+        let newline = std.bytes.find_byte(inbox, at, total, '\n')
+        if newline == total { break at }
+        let line = std.text.from_utf8_lossy(inbox.view_of()[at..newline]).trim()
+        if line != "" {
+            if mcpg.proto.handle_line(mut state, line) is .Some(reply) {
+                reply.push("\n")
+                let wrote: Option<()> = try std.sys.Stdio.write_out(reply)
+                if wrote is .None { open = false }
+            }
+        }
+        continue(newline + 1)
+    }
+    inbox.consume(rest)
+    open
+}
+
+/// Watches every open callback listener and stops watching the ones that closed. An open
+/// listener is registered on every pass: a closed descriptor leaves the queue by itself, and
+/// its number can be handed to the next listener straight away.
+priv fn sync_listeners(state: State, mut poll: std.sys.Poller, mut watched: Vec<i32>) needs { std.sys.Poll } {
+    let open = mcpg.oauth.listeners(state.flow)
+    for fd in watched {
+        if !open.contains(fd) { std.sys.Poll.deregister(mut poll, fd) ?? () }
+    }
+    for fd in open {
+        let token = std.sys.Token { raw: fd.to_u64() + 1 }
+        let added: Option<()> = try std.sys.Poll.register(mut poll, fd, token, std.sys.Interest.of(.Readable))
+        if added is .None { std.sys.Poll.modify(mut poll, fd, token, std.sys.Interest.of(.Readable)) ?? () }
+    }
+    watched = open
+}
+
+/// Serves until standard input ends. One thread waits on standard input and on the OAuth
+/// callback listeners, so a browser returning from Google is answered at once.
+priv fn serve_polled(mut state: State, mut poll: std.sys.Poller) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, mcpg.Tokens, http.Client } {
+    let inbox = std.bytes.Bytes.with_capacity(65_536)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let watched: Vec<i32> = []
+    loop {
+        sync_listeners(state, mut poll, mut watched)
+        let timeout: Option<u64> = if watched.len() > 0 { .Some(TICK_NS) } else { .None }
+        let waited: Option<u64> = try std.sys.Poll.wait(mut poll, mut ready, timeout)
+        if waited is .None { break }
+        mcpg.oauth.expire(mut state.flow)
+        let ended = false
+        for n in 0..ready.len() {
+            let event = ready[n]
+            if event.token.raw == STDIN_TOKEN {
+                let got = try { std.sys.Stdio.read_in(mut inbox)? } catch { std.sys.IoError { .. } => 0 }
+                if !drain(mut state, mut inbox) || got == 0 { ended = true }
+            } else {
+                mcpg.oauth.on_readable(mut state.flow, (event.token.raw - 1).to_i32())
+            }
+        }
+        if ended { break }
+    }
+}
+
+/// Serves when standard input cannot be polled (a regular file on Linux): requests are read
+/// one after another, and callback listeners are checked after each.
+priv fn serve_blocking(mut state: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Process, mcpg.Tokens, http.Client } {
+    let inbox = std.bytes.Bytes.with_capacity(65_536)
+    loop {
+        let got = try { std.sys.Stdio.read_in(mut inbox)? } catch { std.sys.IoError { .. } => 0 }
+        let open = drain(mut state, mut inbox)
+        mcpg.oauth.expire(mut state.flow)
+        for fd in mcpg.oauth.listeners(state.flow) { mcpg.oauth.on_readable(mut state.flow, fd) }
+        if got == 0 || !open { break }
+    }
+}
+
+priv fn serve() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, mcpg.Tokens, http.Client } {
+    let state = State.new()
+    let opened: Option<std.sys.Poller> = try std.sys.Poll.open()
+    let .Some(poll) = opened else {
+        serve_blocking(mut state)
+        return
+    }
+    let watching: Option<()> = try std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: STDIN_TOKEN }, std.sys.Interest.of(.Readable))
+    if watching is .Some(_) { serve_polled(mut state, mut poll) } else { serve_blocking(mut state) }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// Which token store to use: `MCP_GOOGLE_TOKEN_STORE` set to `keychain` or `file` decides;
+/// otherwise the keychain is used when it answers.
+priv fn wants_keychain() -> bool needs { std.sys.Env, std.sys.Process } {
+    match std.sys.Env.var("MCP_GOOGLE_TOKEN_STORE") ?? "" {
+        "keychain" => true,
+        "file" => false,
+        _ => mcpg.stores.keychain_available(),
+    }
+}
+
+/// Tokens go to the system keychain, or to an encrypted file under the config directory on
+/// a machine without one. `MCP_GOOGLE_PASSPHRASE` sets the file's passphrase.
+pub fn main() -> u8 {
+    // googleapis retried a failed read up to three times on 408, 429 and 5xx; so does this.
+    // The server has one thread, so a wait Google asks for is capped at five seconds. There
+    // is no overall deadline: it would also cut off a long upload or download.
+    let retry = http.RetryConfig.backoff(http.BackoffOptions { attempts: 4, base_ms: 500, max_delay_ms: 4_000, max_retry_after_ms: 5_000 })
+    provide { http.Client.Host, http.Client.Retry(retry) } {
+        let trace = (std.sys.Env.var("MCP_GOOGLE_TRACE_REQUESTS") ?? "") != ""
+        provide { mcpg.RequestLog(trace) } { run() }
+        0
+    }
+}
+
+priv fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process, http.Client } {
+    {
+        std.sys.Process.ignore_sigpipe()
+        if wants_keychain() {
+            provide { mcpg.Tokens.Keychain } { serve() }
+        } else {
+            let given = std.sys.Env.var("MCP_GOOGLE_PASSPHRASE") ?? ""
+            let passphrase = if given != "" { given } else { mcpg.stores.default_passphrase() }
+            provide { mcpg.Tokens.File(std.path.join(mcpg.config.default_dir(), "tokens"), passphrase) } { serve() }
+        }
+    }
+}

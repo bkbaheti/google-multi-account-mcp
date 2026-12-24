@@ -1,0 +1,230 @@
+/// The MCP protocol over JSON-RPC: one request line in, at most one response line out.
+namespace mcpg.proto
+
+priv const LATEST_PROTOCOL: str = "2025-11-25"
+
+priv fn supported_protocols() -> Vec<str> { ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"] }
+
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+pub const INTERNAL_ERROR: i64 = -32603
+
+/// What a request produced: a result object, or a JSON-RPC error.
+pub enum Answer {
+    Result { value: std.json.Value }
+    /// A result whose JSON text is already built.
+    Raw { text: str }
+    Error { code: i64, message: str }
+}
+
+/// Every tool, in the order `tools/list` shows them.
+pub fn tools() -> Vec<mcpg.ToolDef> {
+    let all = mcpg.catalog.google()
+    for t in mcpg.catalog.gmail() { all.push(t.clone()) }
+    for t in mcpg.catalog.drive() { all.push(t.clone()) }
+    for t in mcpg.catalog.calendar() { all.push(t.clone()) }
+    all
+}
+
+priv fn quoted(text: str) -> str { mcpg.j.compact(mcpg.j.s(text)) }
+
+/// The `tools/list` result. Schemas are inserted as written in the catalog.
+pub fn tools_list_text() -> str {
+    let out = "{\"tools\":["
+    let first = true
+    for t in tools() {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"name\":${quoted(t.name)},\"description\":${quoted(t.description)},\"inputSchema\":${t.schema},\"execution\":{\"taskSupport\":\"forbidden\"}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn initialize(params: std.json.Value) -> Answer {
+    let requested = mcpg.j.text(params, "protocolVersion")
+    let version = if supported_protocols().contains(requested) { requested } else { LATEST_PROTOCOL }
+    let changed = mcpg.j.obj([("listChanged", mcpg.j.b(true))])
+    .Result(mcpg.j.obj([
+        ("protocolVersion", mcpg.j.s(version)),
+        ("capabilities", mcpg.j.obj([("tools", changed.clone()), ("prompts", changed.clone()), ("resources", changed.clone())])),
+        ("serverInfo", mcpg.j.obj([("name", mcpg.j.s("mcp-google")), ("version", mcpg.j.s(mcpg.build.VERSION))])),
+    ]))
+}
+
+priv fn tool_result(reply: mcpg.Reply) -> Answer {
+    let content = mcpg.j.arr([mcpg.j.obj([("type", mcpg.j.s("text")), ("text", mcpg.j.s(reply.text))])])
+    if reply.is_error { .Result(mcpg.j.obj([("content", content), ("isError", mcpg.j.b(true))])) } else { .Result(mcpg.j.obj([("content", content)])) }
+}
+
+priv fn tool_error(message: str) -> Answer { tool_result(mcpg.Reply { text: message.clone(), is_error: true }) }
+
+/// The message for request parameters of the wrong shape, as the TypeScript SDK printed it.
+priv fn bad_params(expected: str, field: str, received: str) -> Answer {
+    let issue = mcpg.j.obj([
+        ("expected", mcpg.j.s(expected)),
+        ("code", mcpg.j.s("invalid_type")),
+        ("path", mcpg.j.strs(["params", field.clone()])),
+        ("message", mcpg.j.s("Invalid input: expected $expected, received $received")),
+    ])
+    .Error { code: INTERNAL_ERROR, message: mcpg.j.pretty(mcpg.j.arr([issue])) }
+}
+
+/// Whether a schema declares any argument. A tool that declares none accepts a call with
+/// no `arguments` at all.
+priv fn declares_arguments(schema: std.json.Value) -> bool {
+    mcpg.j.keys(mcpg.j.get(schema, "properties") ?? mcpg.j.null()).len() > 0
+}
+
+/// The problem reported when `arguments` is absent but the schema declares some.
+priv fn missing_arguments() -> std.json.Value {
+    mcpg.j.obj([
+        ("expected", mcpg.j.s("object")),
+        ("code", mcpg.j.s("invalid_type")),
+        ("path", mcpg.j.arr([])),
+        ("message", mcpg.j.s("Invalid input: expected object, received undefined")),
+    ])
+}
+
+priv fn call_tool(mut state: mcpg.State, params: std.json.Value) -> Answer needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Process, mcpg.Tokens, http.Client } {
+    let .Some(name) = mcpg.j.get_str(params, "name") else {
+        let given = mcpg.j.get(params, "name")
+        return bad_params("string", "name", match given { .Some(v) => mcpg.validate.js_type(v), .None => "undefined" })
+    }
+    let given = mcpg.j.get(params, "arguments")
+    let args = given.clone() ?? std.json.object().finish()
+    if !args.is_object() { return bad_params("record", "arguments", mcpg.validate.js_type(args)) }
+
+    let schema: Option<str> = .None
+    for t in tools() {
+        if t.name == name { schema = .Some(t.schema.clone()) }
+    }
+    let .Some(schema_text) = schema else { return tool_error("MCP error $INVALID_PARAMS: Tool $name not found") }
+    let parsed = try { std.json.Value.parse(schema_text)? } catch { std.json.Bad { .. } => return tool_error("MCP error $INTERNAL_ERROR: Tool $name has an invalid schema") }
+    let issues: Vec<std.json.Value> = if given is .None && declares_arguments(parsed) { [missing_arguments()] } else { mcpg.validate.problems(parsed, args) }
+    if issues.len() > 0 {
+        return tool_error("MCP error $INVALID_PARAMS: Input validation error: Invalid arguments for tool $name: ${mcpg.validate.describe(issues)}")
+    }
+
+    if mcpg.google.call(mut state, name, args) is .Some(reply) { return tool_result(reply) }
+    if mcpg.gmail.call(name, args) is .Some(reply) { return tool_result(reply) }
+    if mcpg.drive.call(name, args) is .Some(reply) { return tool_result(reply) }
+    if mcpg.calendar.call(name, args) is .Some(reply) { return tool_result(reply) }
+    tool_error("MCP error $INVALID_PARAMS: Tool $name not found")
+}
+
+priv fn get_prompt(params: std.json.Value) -> Answer {
+    let name = mcpg.j.text(params, "name")
+    let .Some(prompt) = mcpg.prompts.find(name) else { return .Error { code: INVALID_PARAMS, message: "MCP error $INVALID_PARAMS: Prompt $name not found" } }
+    let given = mcpg.j.get(params, "arguments")
+    let args = given.clone() ?? std.json.object().finish()
+    if !args.is_object() { return bad_params("record", "arguments", mcpg.validate.js_type(args)) }
+    // The protocol types prompt arguments as text, so any other value is refused first.
+    let not_text: Vec<std.json.Value> = []
+    for key in mcpg.j.keys(args) {
+        let value = mcpg.j.get(args, key) ?? mcpg.j.null()
+        if !value.is_str() {
+            not_text.push(mcpg.j.obj([
+                ("expected", mcpg.j.s("string")),
+                ("code", mcpg.j.s("invalid_type")),
+                ("path", mcpg.j.strs(["params", "arguments", key.clone()])),
+                ("message", mcpg.j.s("Invalid input: expected string, received ${mcpg.validate.js_type(value)}")),
+            ]))
+        }
+    }
+    if not_text.len() > 0 { return .Error { code: INTERNAL_ERROR, message: mcpg.j.pretty(mcpg.j.arr(not_text)) } }
+    let schema = mcpg.prompts.schema(prompt)
+    let issues: Vec<std.json.Value> = if given is .None && declares_arguments(schema) { [missing_arguments()] } else { mcpg.validate.problems(schema, args) }
+    if issues.len() > 0 {
+        return .Error { code: INVALID_PARAMS, message: "MCP error $INVALID_PARAMS: Invalid arguments for prompt $name: ${mcpg.validate.describe(issues)}" }
+    }
+    let content = mcpg.j.obj([("type", mcpg.j.s("text")), ("text", mcpg.j.s(mcpg.prompts.render(name, args)))])
+    .Result(mcpg.j.obj([("messages", mcpg.j.arr([mcpg.j.obj([("role", mcpg.j.s("user")), ("content", content)])]))]))
+}
+
+priv fn resource_list() -> Answer {
+    .Result(mcpg.j.obj([("resources", mcpg.j.arr([
+        mcpg.j.obj([
+            ("uri", mcpg.j.s("accounts://list")),
+            ("name", mcpg.j.s("accounts")),
+            ("description", mcpg.j.s("List all connected Google accounts with their capabilities")),
+            ("mimeType", mcpg.j.s("application/json")),
+        ]),
+        mcpg.j.obj([
+            ("uri", mcpg.j.s("cache://stats")),
+            ("name", mcpg.j.s("cache-stats")),
+            ("description", mcpg.j.s("Cache statistics including hit rate, size, and eviction counts")),
+            ("mimeType", mcpg.j.s("application/json")),
+        ]),
+    ]))]))
+}
+
+priv fn accounts_resource() -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { mcpg.Failure } {
+    let accounts: Vec<std.json.Value> = []
+    for a in mcpg.accounts.list()? {
+        let o = std.json.object()
+        o.push("id", mcpg.j.s(a.id))
+        o.push("email", mcpg.j.s(a.email))
+        if a.alias is .Some(alias) { o.push("alias", mcpg.j.s(alias)) }
+        if a.description is .Some(description) { o.push("description", mcpg.j.s(description)) }
+        o.push("capabilities", mcpg.accounts.capability_view(a.scopes))
+        o.push("labels", mcpg.j.strs(a.labels))
+        o.push("addedAt", mcpg.j.s(a.added_at))
+        accounts.push(o.finish())
+    }
+    let count = accounts.len()
+    mcpg.j.obj([("accounts", mcpg.j.arr(accounts)), ("count", mcpg.j.u(count))])
+}
+
+priv fn read_resource(state: mcpg.State, params: std.json.Value) -> Answer needs { std.sys.Env, std.sys.Fs } {
+    let uri = mcpg.j.text(params, "uri")
+    let body = match uri {
+        "accounts://list" => try { accounts_resource()? } catch { mcpg.Failure { message, .. } => return .Error { code: INTERNAL_ERROR, message } },
+        "cache://stats" => {
+            let stats = state.cache
+            mcpg.j.obj([
+                ("hits", mcpg.j.u(stats.hits)),
+                ("misses", mcpg.j.u(stats.misses)),
+                ("evictions", mcpg.j.u(stats.evictions)),
+                ("size", mcpg.j.u(stats.size)),
+                ("hitRate", mcpg.j.s(stats.hit_rate())),
+            ])
+        },
+        _ => return .Error { code: INVALID_PARAMS, message: "MCP error $INVALID_PARAMS: Resource $uri not found" },
+    }
+    .Result(mcpg.j.obj([("contents", mcpg.j.arr([mcpg.j.obj([
+        ("uri", mcpg.j.s(uri)),
+        ("mimeType", mcpg.j.s("application/json")),
+        ("text", mcpg.j.s(mcpg.j.pretty(body))),
+    ])]))]))
+}
+
+priv fn answer(mut state: mcpg.State, method: str, params: std.json.Value) -> Answer needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Process, mcpg.Tokens, http.Client } {
+    match method {
+        "initialize" => initialize(params),
+        "ping" => .Result(std.json.object().finish()),
+        "tools/list" => .Raw(tools_list_text()),
+        "tools/call" => call_tool(mut state, params),
+        "prompts/list" => .Result(mcpg.prompts.list_value()),
+        "prompts/get" => get_prompt(params),
+        "resources/list" => resource_list(),
+        "resources/templates/list" => .Result(mcpg.j.obj([("resourceTemplates", mcpg.j.arr([]))])),
+        "resources/read" => read_resource(state, params),
+        _ => .Error { code: METHOD_NOT_FOUND, message: "Method not found" },
+    }
+}
+
+/// Handles one JSON-RPC line. `None` for a notification, a response, or a line that is not
+/// a JSON object: none of those gets a reply.
+pub fn handle_line(mut state: mcpg.State, line: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Process, mcpg.Tokens, http.Client } {
+    let message = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(method) = mcpg.j.get_str(message, "method") else { return .None }
+    let .Some(id) = mcpg.j.get(message, "id") else { return .None }
+    let params = mcpg.j.get(message, "params") ?? std.json.object().finish()
+    let head = "{\"jsonrpc\":\"2.0\",\"id\":${mcpg.j.compact(id)},"
+    match answer(mut state, method, params) {
+        .Result(value) => .Some("$head\"result\":${mcpg.j.compact(value)}}"),
+        .Raw(text) => .Some("$head\"result\":$text}"),
+        .Error { code, message } => .Some("$head\"error\":${mcpg.j.compact(mcpg.j.obj([("code", mcpg.j.i(code)), ("message", mcpg.j.s(message))]))}}"),
+    }
+}

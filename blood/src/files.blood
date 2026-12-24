@@ -1,0 +1,95 @@
+/// Reading a local file for upload, with the checks the tools promise.
+namespace mcpg.files
+
+/// Gmail's hard limit for an attachment: 25 MB.
+pub const GMAIL_MAX_ATTACHMENT_BYTES: u64 = 26_214_400
+
+/// The guard for a Drive simple upload: 50 MB.
+pub const DRIVE_MAX_UPLOAD_BYTES: u64 = 52_428_800
+
+/// Megabytes with one decimal, as JavaScript's `toFixed(1)` prints them.
+pub fn megabytes(bytes: u64) -> str {
+    let tenths = (bytes * 10 + 524_288) / 1_048_576
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// The working directory: where the process runs, or `PWD` when the filesystem cannot say.
+priv fn working_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let real = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "" }
+    if real.starts_with("/") { return real }
+    let named = std.sys.Env.var("PWD") ?? ""
+    if named.starts_with("/") { named } else { "/" }
+}
+
+/// `path` made absolute against the working directory and normalized.
+pub fn absolute(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(working_dir(), path))
+}
+
+/// The bytes of the regular file at `path`, or the reason it cannot be used. Paths with `..`
+/// are refused, and so is a file larger than `max_bytes`.
+pub fn read(path: str, max_bytes: u64) -> Result<Vec<u8>, str> needs { std.sys.Env, std.sys.Fs } {
+    if path.contains("..") { return .Err("File path must not contain \"..\" path segments") }
+    let resolved = absolute(path)
+    // Follows a symbolic link, so a linked file can be uploaded.
+    let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))? } catch { std.sys.IoError { .. } => return .Err("File not found: $resolved") }
+    if stat.kind != std.sys.FileKind.File { return .Err("Path is not a regular file: $resolved") }
+    if stat.len > max_bytes {
+        return .Err("File too large: ${megabytes(stat.len)} MB exceeds ${megabytes(max_bytes)} MB limit ($resolved)")
+    }
+    try { .Ok(std.sys.Fs.read(resolved)?) } catch { std.sys.IoError { .. } => .Err("File not found: $resolved") }
+}
+
+/// Standard base64 with padding.
+pub fn base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, std.enc.Base64.Standard) }
+
+/// URL-safe base64 without padding, as Gmail's `raw` and `data` fields use.
+pub fn base64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad) }
+
+/// Decodes base64 in either alphabet, with or without padding. `None` when it is not base64.
+pub fn base64_decode(text: str) -> Option<Vec<u8>> {
+    let standard = std.bytes.Bytes.with_capacity(text.len())
+    for n in 0..text.len() {
+        let c = text.byte(n)
+        if c > 127 { return .None }
+        if c == '-' { standard.push_byte('+') } else if c == '_' { standard.push_byte('/') } else if c != '=' && c != '\n' && c != '\r' { standard.push_byte(c) }
+    }
+    try { .Some(std.enc.base64_decode_vec_with(standard, std.enc.Base64.StandardNoPad, std.enc.Base64Mode.Lenient)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Decodes base64 the way Node's `Buffer.from(text, 'base64')` does: characters outside
+/// either alphabet are skipped, and padding is optional.
+pub fn base64_decode_lenient(text: str) -> Vec<u8> {
+    let kept = ""
+    for n in 0..text.len() {
+        let c = text.byte(n)
+        if c == '=' { break }
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_'
+        if ok { kept.push(text[n..(n + 1)]) }
+    }
+    if kept.len() % 4 == 1 { kept = kept[0..(kept.len() - 1)].clone() }
+    base64_decode(kept) ?? []
+}
+
+/// A file name with path separators replaced, so it cannot leave the output directory.
+pub fn safe_name(filename: str) -> str { filename.replace("/", "_").replace("\\", "_") }
+
+/// `dir` joined with `name` and normalized, as Node's `path.join` returns it.
+pub fn join(dir: str, name: str) -> str { std.path.normalize("$dir/$name") }
+
+/// Creates `dir` and every missing directory above it. `false` when that fails.
+pub fn make_dirs(dir: str) -> bool needs { std.sys.Fs } {
+    let made: Option<()> = try std.sys.Fs.make_dir_all(dir)
+    made is .Some(_)
+}
+
+/// Writes `bytes` to `path`, replacing its content and following a link there, with the
+/// usual file permissions. `false` when that fails.
+pub fn write(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 420)
+    let .Some(fd) = opened else { return false }
+    let wrote: Option<()> = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    wrote is .Some(_)
+}

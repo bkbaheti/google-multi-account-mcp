@@ -1,0 +1,210 @@
+/// Small helpers over `std.json.Value`: build values, read fields, print like JavaScript.
+namespace mcpg.j
+
+pub fn s(x: str) -> std.json.Value { .Str(x.clone()) }
+
+pub fn b(x: bool) -> std.json.Value { .Bool(x) }
+
+pub fn null() -> std.json.Value { .Null }
+
+pub fn i(x: i64) -> std.json.Value { std.json.Value.from_i64(x) }
+
+pub fn u(x: u64) -> std.json.Value { std.json.Value.from_u64(x) }
+
+pub fn arr(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for v in items { out.push(v.clone()) }
+    .List { items: out }
+}
+
+pub fn strs(items: Vec<str>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for v in items { out.push(s(v)) }
+    .List { items: out }
+}
+
+/// `JSON.stringify(value, null, 2)`.
+pub fn pretty(v: std.json.Value) -> str {
+    std.json.format_pretty(v.encode()) ?? v.encode()
+}
+
+pub fn get_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_str()
+}
+
+pub fn f(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+
+/// An object from key/value pairs, in order.
+pub fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for p in pairs { o.push(p.0, p.1) }
+    o.finish()
+}
+
+pub fn get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    .Some(f.to_owned())
+}
+
+pub fn has(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+
+pub fn get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_bool()
+}
+
+pub fn get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_f64()
+}
+
+pub fn get_i64(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_i64()
+}
+
+/// The string items of an array field; items that are not strings are skipped.
+pub fn get_strs(v: std.json.Value, key: str) -> Option<Vec<str>> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    if !f.is_array() { return .None }
+    let out: Vec<str> = []
+    for n in 0..f.len() {
+        if f.at_view(n) is .Some(item) {
+            if item.as_str() is .Some(text) { out.push(text) }
+        }
+    }
+    .Some(out)
+}
+
+/// The items of an array value (empty for anything else).
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !v.is_array() { return out }
+    for n in 0..v.len() {
+        if v.at_view(n) is .Some(item) { out.push(item.to_owned()) }
+    }
+    out
+}
+
+/// The keys of an object value, in order (empty for anything else).
+pub fn keys(v: std.json.Value) -> Vec<str> {
+    match v {
+        .Object { keys, values } => {
+            let out: Vec<str> = []
+            for n in 0..keys.len() { out.push(keys.get(n).clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+/// `JSON.stringify(value)` with no spaces.
+pub fn compact(v: std.json.Value) -> str { v.encode() }
+
+/// A string field, or `""` when it is missing or not a string.
+pub fn text(v: std.json.Value, key: str) -> str { get_str(v, key) ?? "" }
+
+/// The strings of an array field, or none when it is missing or not an array.
+pub fn texts(v: std.json.Value, key: str) -> Vec<str> { get_strs(v, key) ?? [] }
+
+/// Whether a boolean field is `true`.
+pub fn flag(v: std.json.Value, key: str) -> bool { get_bool(v, key) == .Some(true) }
+
+/// A string field that is present and not empty, as a JavaScript truthiness test reads it.
+pub fn filled(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = get_str(v, key) else { return .None }
+    if found == "" { .None } else { .Some(found) }
+}
+
+/// A field that is present and not `null`.
+pub fn present(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(found) = get(v, key) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+/// A field JavaScript would treat as true: not missing, `null`, `false`, `0` or `""`.
+pub fn truthy(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(found) = present(v, key) else { return .None }
+    if found.as_bool() == .Some(false) { return .None }
+    if found.is_number() && found.as_f64() == .Some(0.0) { return .None }
+    if found.as_str() == .Some("") { return .None }
+    .Some(found)
+}
+
+/// A field that holds an object.
+pub fn get_object(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(found) = get(v, key) else { return .None }
+    if found.is_object() { .Some(found) } else { .None }
+}
+
+/// The items of an array field; empty when the field is missing or not an array.
+pub fn get_items(v: std.json.Value, key: str) -> Vec<std.json.Value> { items(get(v, key) ?? null()) }
+
+/// An object with only the listed keys of `from` that are present, in the listed order.
+pub fn pick(from: std.json.Value, wanted: Vec<str>) -> std.json.Value {
+    let o = std.json.object()
+    for key in wanted {
+        if get(from, key) is .Some(value) { o.push(key, value) }
+    }
+    o.finish()
+}
+
+/// Copies `from[field]` to `o[to]` when the field is there, whatever its value.
+pub fn copy_field(mut o: std.json.ObjectBuilder, to: str, from: std.json.Value, field: str) {
+    if get(from, field) is .Some(value) { o.push(to, value) }
+}
+
+/// Copies `from[field]` to `o[to]` when it is a string that is not empty.
+pub fn copy_filled_as(mut o: std.json.ObjectBuilder, to: str, from: std.json.Value, field: str) {
+    if filled(from, field) is .Some(value) { o.push(to, s(value)) }
+}
+
+/// Copies a string field under the same key when it is not empty.
+pub fn copy_filled(mut o: std.json.ObjectBuilder, from: std.json.Value, key: str) { copy_filled_as(mut o, key, from, key) }
+
+/// Copies a field under the same key when it is present and not `null`.
+pub fn copy_present(mut o: std.json.ObjectBuilder, from: std.json.Value, key: str) {
+    if present(from, key) is .Some(value) { o.push(key, value) }
+}
+
+/// Copies a field under the same key when JavaScript would treat it as true.
+pub fn copy_truthy(mut o: std.json.ObjectBuilder, from: std.json.Value, key: str) {
+    if truthy(from, key) is .Some(value) { o.push(key, value) }
+}
+
+/// A key that JavaScript treats as an array index: a whole number written without padding.
+priv fn index_key(key: str) -> Option<u64> {
+    if key == "" || key.len() > 10 { return .None }
+    if key.len() > 1 && key.byte(0) == '0' { return .None }
+    for n in 0..key.len() {
+        if key.byte(n) < '0' || key.byte(n) > '9' { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(key)
+    parsed
+}
+
+/// The keys of an object in the order JavaScript lists them: whole-number keys ascending
+/// first, then the rest as written.
+pub fn js_keys(v: std.json.Value) -> Vec<str> {
+    let numbers: Vec<u64> = []
+    let rest: Vec<str> = []
+    for key in keys(v) {
+        match index_key(key) {
+            .Some(n) => {
+                if !numbers.contains(n) { numbers.push(n) }
+            },
+            .None => {
+                if !rest.contains(key) { rest.push(key.clone()) }
+            },
+        }
+    }
+    numbers.sort()
+    let out: Vec<str> = []
+    for n in numbers { out.push("$n") }
+    for key in rest { out.push(key.clone()) }
+    out
+}
+
+/// The value of JSON text, or `null` when the text is not JSON.
+pub fn parse_or_null(text: str) -> std.json.Value { std.json.Value.parse(text) ?? null() }

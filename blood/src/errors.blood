@@ -1,0 +1,304 @@
+/// The structured failures tools return, each with its code, message and details.
+namespace mcpg.errors
+
+priv fn fail_with(code: str, message: str, details: std.json.Value) -> mcpg.ToolError {
+    mcpg.ToolError { code: code.clone(), message: message.clone(), details: .Some(details.clone()) }
+}
+
+priv fn bare(code: str, message: str) -> mcpg.ToolError {
+    mcpg.ToolError { code: code.clone(), message: message.clone() }
+}
+
+/// `JSON.stringify` of a list of strings, as the messages quote capability lists.
+priv fn quoted_list(items: Vec<str>) -> str { mcpg.j.compact(mcpg.j.strs(items)) }
+
+pub fn account_not_found(account_id: str) -> mcpg.ToolError {
+    fail_with("ACCOUNT_NOT_FOUND", "Account not found: $account_id", mcpg.j.obj([("accountId", mcpg.j.s(account_id))]))
+}
+
+pub fn alias_duplicate(alias: str, existing_account_id: str) -> mcpg.ToolError {
+    fail_with(
+        "ALIAS_DUPLICATE",
+        "Alias \"$alias\" is already assigned to account $existing_account_id. Each alias must be unique.",
+        mcpg.j.obj([("alias", mcpg.j.s(alias)), ("existingAccountId", mcpg.j.s(existing_account_id))]),
+    )
+}
+
+pub fn auth_not_configured(account_id: str) -> mcpg.ToolError {
+    fail_with(
+        "AUTH_NOT_CONFIGURED",
+        "OAuth authentication failed. Try re-adding the account with google_add_account.",
+        mcpg.j.obj([("accountId", mcpg.j.s(account_id))]),
+    )
+}
+
+/// An account named in a recovery hint: its id, and its alias when it has one.
+pub struct Alternative {
+    pub id: str
+    pub alias: Option<str> = .None
+}
+
+/// Other configured accounts that already hold one of `capabilities`. Using one of them is
+/// the only recovery from a permission error that costs no consent screen.
+pub fn alternatives_holding(capabilities: Vec<str>, others: Vec<mcpg.Account>) -> Vec<Alternative> {
+    let out: Vec<Alternative> = []
+    for account in others {
+        if mcpg.caps.has_any(account.scopes, capabilities) {
+            out.push(Alternative { id: account.id.clone(), alias: account.alias.clone() })
+        }
+    }
+    out
+}
+
+priv fn alternatives_value(found: Vec<Alternative>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for a in found {
+        let o = std.json.object()
+        o.push("id", mcpg.j.s(a.id))
+        if a.alias is .Some(alias) { o.push("alias", mcpg.j.s(alias)) }
+        items.push(o.finish())
+    }
+    mcpg.j.arr(items)
+}
+
+priv fn alternative_names(found: Vec<Alternative>) -> str {
+    let names: Vec<str> = []
+    for a in found { names.push(a.alias.clone() ?? a.id.clone()) }
+    std.text.join(names, ", ")
+}
+
+/// Why the narrow remedy of a gate may not be enough for the call being made right now.
+/// `drive.file` reaches only files this server created or the user opened with it, so a file
+/// someone else shared is invisible to it.
+priv fn escalation_condition(remedy: str, escalation: str) -> str {
+    if remedy == "drive:appfiles" && escalation == "drive:read" {
+        "the file was not created by this server and was not explicitly opened with it (for example, it was shared with the account by someone else)"
+    } else {
+        "this account will also need $escalation for operations $remedy does not cover"
+    }
+}
+
+/// A gate refused because the account lacks a capability. The suggested reauth line holds the
+/// account's current capabilities plus the gate's narrow remedy, so following it never
+/// narrows the account and never over-grants.
+pub fn capability_gate(account_ref: str, gate: mcpg.caps.Gate, current_scopes: Vec<str>, others: Vec<mcpg.Account>) -> mcpg.ToolError {
+    let current = mcpg.caps.capabilities_of(current_scopes)
+    let with_remedy = current.clone()
+    with_remedy.push(gate.remedy.clone())
+    let remedy_capabilities = mcpg.caps.unique(with_remedy)
+    let found = alternatives_holding(gate.accept, others)
+
+    let message = "Account \"$account_ref\" is missing capability: ${gate.remedy}. Use google_reauth_account accountId=\"$account_ref\" capabilities=${quoted_list(remedy_capabilities)} to add it without losing existing access."
+    let details = std.json.object()
+    details.push("accountRef", mcpg.j.s(account_ref))
+    details.push("missing", mcpg.j.strs([gate.remedy.clone()]))
+    details.push("currentCapabilities", mcpg.j.strs(current))
+    details.push("suggestedCapabilities", mcpg.j.strs(remedy_capabilities))
+    if gate.escalation is .Some(escalation) {
+        let with_escalation = current.clone()
+        with_escalation.push(escalation.clone())
+        let escalation_capabilities = mcpg.caps.unique(with_escalation)
+        message.push("\n\nIf ${escalation_condition(gate.remedy, escalation)}, ${gate.remedy} alone will not be enough. Use google_reauth_account accountId=\"$account_ref\" capabilities=${quoted_list(escalation_capabilities)} instead.")
+        details.push("escalation", mcpg.j.s(escalation))
+        details.push("escalationCapabilities", mcpg.j.strs(escalation_capabilities))
+    }
+    if found.len() > 0 {
+        message.push("\n\nAlternatively, these already-connected account(s) already hold ${gate.remedy} and could be used for this call directly, at no cost of a new consent screen: ${alternative_names(found)}.")
+    }
+    details.push("retryable", mcpg.j.b(false))
+    details.push("reauthHelps", mcpg.j.b(true))
+    details.push("requiresHumanApproval", mcpg.j.b(true))
+    details.push("alternativeAccounts", alternatives_value(found))
+    fail_with("CAPABILITY_INSUFFICIENT", message, details.finish())
+}
+
+pub fn confirmation_required(operation: str, hint: Option<str>) -> mcpg.ToolError {
+    let details = std.json.object()
+    details.push("operation", mcpg.j.s(operation))
+    if hint is .Some(text) {
+        if text != "" { details.push("hint", mcpg.j.s(text)) }
+    }
+    fail_with("CONFIRMATION_REQUIRED", "Confirmation required. Set confirm: true to $operation.", details.finish())
+}
+
+/// A rate limit is the mirror of a capability gate: retrying is the fix, reauth is not.
+pub fn rate_limited(retry_after_ms: Option<u64>) -> mcpg.ToolError {
+    let details = std.json.object()
+    let message = "Rate limited. Please try again later."
+    if retry_after_ms is .Some(ms) {
+        details.push("retryAfterMs", mcpg.j.u(ms))
+        if ms > 0 { message = "Rate limited. Retry after ${(ms + 999) / 1000} seconds." }
+    }
+    details.push("retryable", mcpg.j.b(true))
+    details.push("reauthHelps", mcpg.j.b(false))
+    details.push("requiresHumanApproval", mcpg.j.b(false))
+    fail_with("RATE_LIMITED", message, details.finish())
+}
+
+priv fn api_error(code: str, service: str, original: str, status: Option<u64>) -> mcpg.ToolError {
+    let details = std.json.object()
+    details.push("originalMessage", mcpg.j.s(original))
+    if status is .Some(n) {
+        if n != 0 { details.push("statusCode", mcpg.j.u(n)) }
+    }
+    fail_with(code, "$service API error: $original", details.finish())
+}
+
+pub fn gmail_api_error(original: str, status: Option<u64>) -> mcpg.ToolError { api_error("GMAIL_API_ERROR", "Gmail", original, status) }
+
+pub fn drive_api_error(original: str, status: Option<u64>) -> mcpg.ToolError { api_error("DRIVE_API_ERROR", "Drive", original, status) }
+
+pub fn calendar_api_error(original: str, status: Option<u64>) -> mcpg.ToolError { api_error("CALENDAR_API_ERROR", "Calendar", original, status) }
+
+priv fn not_found(code: str, what: str, key: str, id: str) -> mcpg.ToolError {
+    fail_with(code, "$what not found: $id", mcpg.j.obj([(key.clone(), mcpg.j.s(id))]))
+}
+
+pub fn message_not_found(id: str) -> mcpg.ToolError { not_found("MESSAGE_NOT_FOUND", "Message", "messageId", id) }
+
+pub fn thread_not_found(id: str) -> mcpg.ToolError { not_found("THREAD_NOT_FOUND", "Thread", "threadId", id) }
+
+pub fn draft_not_found(id: str) -> mcpg.ToolError { not_found("DRAFT_NOT_FOUND", "Draft", "draftId", id) }
+
+pub fn filter_not_found(id: str) -> mcpg.ToolError { not_found("FILTER_NOT_FOUND", "Filter", "filterId", id) }
+
+pub fn file_not_found(id: str) -> mcpg.ToolError { not_found("FILE_NOT_FOUND", "File", "fileId", id) }
+
+pub fn folder_not_found(id: str) -> mcpg.ToolError { not_found("FOLDER_NOT_FOUND", "Folder", "folderId", id) }
+
+pub fn event_not_found(id: str) -> mcpg.ToolError { not_found("EVENT_NOT_FOUND", "Event", "eventId", id) }
+
+pub fn calendar_not_found(id: str) -> mcpg.ToolError { not_found("CALENDAR_NOT_FOUND", "Calendar", "calendarId", id) }
+
+pub fn validation(message: str, field: Option<str>) -> mcpg.ToolError {
+    match field {
+        .Some(name) => fail_with("VALIDATION_ERROR", message, mcpg.j.obj([("field", mcpg.j.s(name))])),
+        .None => bare("VALIDATION_ERROR", message),
+    }
+}
+
+pub fn filter_limit_exceeded() -> mcpg.ToolError {
+    fail_with("FILTER_LIMIT_EXCEEDED", "Gmail filter limit exceeded. Maximum 1000 filters allowed per account.", mcpg.j.obj([("limit", mcpg.j.u(1000))]))
+}
+
+pub fn drive_quota_exceeded() -> mcpg.ToolError { bare("DRIVE_QUOTA_EXCEEDED", "Drive storage quota exceeded.") }
+
+pub fn internal(message: str) -> mcpg.ToolError { bare("INTERNAL_ERROR", message) }
+
+/// Rejects arguments a tool does not declare. The removed `scopeTier` / `scopeTiers`
+/// arguments get a message that names the capabilities each old tier maps to, because a
+/// silently ignored tier would re-grant an account its existing scopes and report success.
+pub fn reject_unknown_args(args: std.json.Value, known: Vec<str>) -> Option<mcpg.ToolError> {
+    let unknown: Vec<str> = []
+    for key in mcpg.j.keys(args) {
+        if !known.contains(key) { unknown.push(key.clone()) }
+    }
+    if unknown.len() == 0 { return .None }
+    let details = mcpg.j.obj([("unknownArgs", mcpg.j.strs(unknown))])
+
+    let legacy: Vec<str> = []
+    for key in unknown {
+        if key == "scopeTier" || key == "scopeTiers" { legacy.push(key.clone()) }
+    }
+    if legacy.len() == 0 {
+        return .Some(fail_with("VALIDATION_ERROR", "Unknown argument(s): ${std.text.join(unknown, ", ")}. Valid arguments are: ${std.text.join(known, ", ")}.", details))
+    }
+
+    let hints: Vec<str> = []
+    for key in legacy {
+        let given = mcpg.j.get(args, key) ?? mcpg.j.null()
+        let tiers: Vec<str> = []
+        if given.is_array() {
+            for item in mcpg.j.items(given) {
+                if item.as_str() is .Some(tier) { tiers.push(tier) }
+            }
+        } else if given.as_str() is .Some(tier) {
+            tiers.push(tier)
+        }
+        for tier in tiers {
+            match mcpg.caps.legacy_tier(tier) {
+                .Some(mapped) => hints.push("\"$tier\" -> capabilities: ${quoted_list(mapped)}"),
+                .None => hints.push("\"$tier\" is not a recognized scope tier"),
+            }
+        }
+    }
+    let verb = if legacy.len() == 1 { "was" } else { "were" }
+    let message = "${std.text.join(legacy, "/")} $verb removed in 0.5.0. Use capabilities instead."
+    if hints.len() > 0 { message.push(" ${std.text.join(hints, "; ")}.") }
+    .Some(fail_with("VALIDATION_ERROR", message, details))
+}
+
+/// A Drive not-found or forbidden on an account whose only Drive read access is
+/// `drive:appfiles`. That grant is per file, so the failure means either "no such file" or
+/// "the file exists outside this grant", and Drive gives no way to tell them apart. The
+/// message never says the file is missing, only that its absence is unproven.
+pub fn drive_file_not_visible(account_ref: str, current_scopes: Vec<str>, others: Vec<mcpg.Account>) -> mcpg.ToolError {
+    let current = mcpg.caps.capabilities_of(current_scopes)
+    let with_read = current.clone()
+    with_read.push("drive:read")
+    let suggested = mcpg.caps.unique(with_read)
+    let found = alternatives_holding(["drive:read"], others)
+    let reach = mcpg.text.lower(mcpg.caps.info("drive:appfiles").reach)
+
+    let message = "Account \"$account_ref\" holds only drive:appfiles for Drive, which reaches $reach This call failed, but that does NOT mean the file does not exist — it may exist and simply sit outside this grant's reach. Do not report it as missing or nonexistent; say the view from this account is inconclusive. Use google_reauth_account accountId=\"$account_ref\" capabilities=${quoted_list(suggested)} to add drive:read, which can see every file the account can see, and check again."
+    if found.len() > 0 {
+        message.push("\n\nAlternatively, these already-connected account(s) already hold drive:read and may be able to see this file directly, at no cost of a new consent screen: ${alternative_names(found)}.")
+    }
+    fail_with("DRIVE_FILE_NOT_VISIBLE", message, mcpg.j.obj([
+        ("accountRef", mcpg.j.s(account_ref)),
+        ("ambiguous", mcpg.j.b(true)),
+        ("currentCapabilities", mcpg.j.strs(current)),
+        ("suggestedCapabilities", mcpg.j.strs(suggested)),
+        ("retryable", mcpg.j.b(false)),
+        ("reauthHelps", mcpg.j.b(true)),
+        ("requiresHumanApproval", mcpg.j.b(true)),
+        ("alternativeAccounts", alternatives_value(found)),
+    ]))
+}
+
+/// Classifies an unstructured failure message the way the TypeScript server did: by the
+/// status code or wording inside it.
+pub fn from_message(message: str) -> mcpg.ToolError {
+    let original = mcpg.j.obj([("originalError", mcpg.j.s(message))])
+    if message.contains("404") || message.contains("not found") {
+        return fail_with("MESSAGE_NOT_FOUND", message, original)
+    }
+    if message.contains("401") || message.contains("unauthorized") {
+        return fail_with("AUTH_EXPIRED", "Authentication expired or invalid. Try re-adding the account.", original)
+    }
+    if message.contains("403") || message.contains("forbidden") {
+        return fail_with("CAPABILITY_INSUFFICIENT", "Permission denied. The account may need additional capabilities.", original)
+    }
+    if message.contains("429") || message.contains("quota") || message.contains("rate") {
+        return fail_with("RATE_LIMITED", "Rate limited. Please try again later.", original)
+    }
+    bare("UNKNOWN_ERROR", message)
+}
+
+/// What a Drive read tool knows when a call fails.
+pub struct DriveReadContext {
+    pub account_ref: str
+    pub account_scopes: Vec<str>
+    pub other_accounts: Vec<mcpg.Account>
+}
+
+/// Like `from_message`, with one change. On an account that holds `drive:appfiles` but not
+/// `drive:read`, a not-found or forbidden becomes `DRIVE_FILE_NOT_VISIBLE`. An account with
+/// `drive:read` gets the ordinary answer tagged `ambiguous: false`. Both 404 and 403 count,
+/// because which one Drive sends for a file outside the grant is not confirmed.
+pub fn from_drive_message(message: str, context: DriveReadContext) -> mcpg.ToolError {
+    let appfiles_only = mcpg.caps.has(context.account_scopes, "drive:appfiles") && !mcpg.caps.has(context.account_scopes, "drive:read")
+    if appfiles_only && (message.contains("404") || message.contains("not found") || message.contains("403") || message.contains("forbidden")) {
+        return drive_file_not_visible(context.account_ref, context.account_scopes, context.other_accounts)
+    }
+    let result = from_message(message)
+    if result.code == "MESSAGE_NOT_FOUND" || result.code == "CAPABILITY_INSUFFICIENT" {
+        let details = std.json.object()
+        if result.details is .Some(d) {
+            for key in mcpg.j.keys(d) { details.push(key, mcpg.j.get(d, key) ?? mcpg.j.null()) }
+        }
+        details.push("ambiguous", mcpg.j.b(false))
+        return mcpg.ToolError { code: result.code.clone(), message: result.message.clone(), details: .Some(details.finish()) }
+    }
+    result
+}

@@ -1,0 +1,243 @@
+namespace mcpg.gmail
+
+test "a name that is not a Gmail tool is not handled" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        assert call("drive_search_files", std.json.object().finish()) is .None
+        assert gate_of("gmail_unknown") is .None
+    }
+}
+
+test "every Gmail tool in the catalog has a gate, and nothing else does" {
+    for tool in mcpg.catalog.gmail() {
+        assert gate_of(tool.name) is .Some(_)
+    }
+    assert mcpg.catalog.gmail().len() == 29
+}
+
+test "an unknown account is refused before any request" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let reply = run_tool("gmail_search_messages", r#"{"accountId":"nobody","query":"is:unread"}"#)?
+        assert reply.is_error
+        assert reply.text == "{\n  \"code\": \"ACCOUNT_NOT_FOUND\",\n  \"message\": \"Account not found: nobody\",\n  \"details\": {\n    \"accountId\": \"nobody\"\n  }\n}"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a read-only account is refused each kind of write, naming the missing capability" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let compose = std.json.Value.parse(run_tool("gmail_create_draft", r#"{"accountId":"reader","to":"a@example.org","subject":"s","body":"b"}"#)?.text)?
+        assert mcpg.j.get_str(compose, "code") == .Some("CAPABILITY_INSUFFICIENT")
+        assert (mcpg.j.text(compose, "message")).starts_with("Account \"reader\" is missing capability: mail:compose. Use google_reauth_account accountId=\"reader\" capabilities=[\"mail:read\",\"mail:compose\"] to add it without losing existing access.")
+        assert (mcpg.j.text(compose, "message")).ends_with("at no cost of a new consent screen: work.")
+        let modify = run_tool("gmail_archive", r#"{"accountId":"reader","messageId":"18f3a2b4c5d6e7f8"}"#)?
+        assert modify.is_error && modify.text.contains("is missing capability: mail:modify.")
+        let settings = run_tool("gmail_list_filters", r#"{"accountId":"reader"}"#)?
+        assert settings.is_error && settings.text.contains("is missing capability: mail:settings.")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "listing labels accepts either read or modify, and suggests read when neither is held" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        mcpg.testkit.add_account("acct-settings", "ops@example.org", .Some("ops"), ["mail:settings"])?
+        http.ClientStubCtrl.on_get("$PATH/labels", 200, r#"{"labels":[]}"#)
+        assert !run_tool("gmail_list_labels", r#"{"accountId":"reader"}"#)?.is_error
+        assert !run_tool("gmail_list_labels", r#"{"accountId":"work"}"#)?.is_error
+        let refused = run_tool("gmail_list_labels", r#"{"accountId":"ops"}"#)?
+        assert refused.is_error && refused.text.contains("is missing capability: mail:read.")
+    }
+}
+
+test "a config that cannot be read is reported as plain error text" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        mcpg.testkit.use_memory_config()
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/config.json", "{broken")?
+        let reply = run_tool("gmail_list_labels", r#"{"accountId":"work"}"#)?
+        assert reply == mcpg.Reply { text: "Invalid JSON in config file: /cfg/config.json", is_error: true }
+    }
+}
+
+test "search sends the query with defaults and returns ids, the next page token and the estimate" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/messages", 200, r#"{"messages":[{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000"},{"id":"18f3a2b4c5d6e7f9","threadId":"18f3a2b4c5d60000"}],"nextPageToken":"0812","resultSizeEstimate":0}"#)
+        let reply = run_tool("gmail_search_messages", r#"{"accountId":"reader","query":"from:meera.iyer@example.org is:unread"}"#)?
+        assert !reply.is_error
+        assert mcpg.testkit.compact(reply) == r#"{"messages":[{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000"},{"id":"18f3a2b4c5d6e7f9","threadId":"18f3a2b4c5d60000"}],"nextPageToken":"0812","resultSizeEstimate":0}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].method == http.Method.Get
+        assert sent[0].url == "$API/messages?q=from%3Ameera.iyer%40example.org%20is%3Aunread&maxResults=20&includeSpamTrash=false"
+        assert sent[0].headers.get("authorization") == .Some("Bearer token-acct-arjun")
+    }
+}
+
+test "search passes maxResults and pageToken, and an empty mailbox gives an empty list" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/messages", 200, r#"{}"#)
+        let reply = run_tool("gmail_search_messages", r#"{"accountId":"reader","query":"label:receipts","maxResults":5,"pageToken":"0812"}"#)?
+        assert reply.text == "{\n  \"messages\": []\n}"
+        assert http.ClientStubCtrl.requests()[0].url == "$API/messages?q=label%3Areceipts&maxResults=5&includeSpamTrash=false&pageToken=0812"
+    }
+}
+
+test "a message shows its ids, labels, snippet, headers and plain-text body" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8", 200, planning_message("18f3a2b4c5d6e7f8"))
+        let reply = run_tool("gmail_get_message", r#"{"accountId":"reader","messageId":"18f3a2b4c5d6e7f8"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","labelIds":["INBOX","UNREAD"],"snippet":"Agenda for Thursday","from":"Meera Iyer <meera.iyer@example.org>","to":"priya.nair@example.org","cc":"dev.leads@example.org","subject":"Thursday planning","date":"Mon, 10 Jun 2024 09:15:00 +0530","messageId":"<CAF1x9k@mail.example.org>","body":"Agenda for Thursday"}"#
+        assert http.ClientStubCtrl.requests()[0].url == "$API/messages/18f3a2b4c5d6e7f8?format=full"
+    }
+}
+
+test "metadataHeaders are sent only for the metadata format and then echoed as raw headers" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8", 200, r#"{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","payload":{"headers":[{"name":"List-Unsubscribe","value":"<mailto:leave@example.org>"},{"name":"Subject","value":"Weekly digest"}]}}"#)
+        let metadata = run_tool("gmail_get_message", r#"{"accountId":"reader","messageId":"18f3a2b4c5d6e7f8","format":"metadata","metadataHeaders":["List-Unsubscribe","Subject"]}"#)?
+        assert mcpg.testkit.compact(metadata) == r#"{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","subject":"Weekly digest","headers":[{"name":"List-Unsubscribe","value":"<mailto:leave@example.org>"},{"name":"Subject","value":"Weekly digest"}]}"#
+        let _ = run_tool("gmail_get_message", r#"{"accountId":"reader","messageId":"18f3a2b4c5d6e7f8","format":"full","metadataHeaders":["Subject"]}"#)?
+        let _ = run_tool("gmail_get_message", r#"{"accountId":"reader","messageId":"18f3a2b4c5d6e7f8","format":"metadata","metadataHeaders":[]}"#)?
+        let _ = run_tool("gmail_get_message", r#"{"accountId":"reader","messageId":"18f3a2b4c5d6e7f8","format":"minimal"}"#)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "$API/messages/18f3a2b4c5d6e7f8?format=metadata&metadataHeaders=List-Unsubscribe&metadataHeaders=Subject"
+        assert sent[1].url == "$API/messages/18f3a2b4c5d6e7f8?format=full"
+        assert sent[2].url == "$API/messages/18f3a2b4c5d6e7f8?format=metadata"
+        assert sent[3].url == "$API/messages/18f3a2b4c5d6e7f8?format=minimal"
+    }
+}
+
+test "a message with no payload shows no headers, and raw headers echo as an empty list" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8", 200, r#"{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","snippet":""}"#)
+        let reply = run_tool("gmail_get_message", r#"{"accountId":"reader","messageId":"18f3a2b4c5d6e7f8","format":"metadata","metadataHeaders":["Subject"]}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"id":"18f3a2b4c5d6e7f8","threadId":"18f3a2b4c5d60000","headers":[]}"#
+    }
+}
+
+test "header fields match names without regard to case and never include References" {
+    let message = mcpg.gmail.client.message_of(std.json.Value.parse(r#"{"id":"m","threadId":"t","payload":{"headers":[{"name":"FROM","value":"meera.iyer@example.org"},{"name":"reply-to","value":"desk@example.org"},{"name":"BCC","value":"audit@example.org"},{"name":"in-reply-to","value":"<a@x>"},{"name":"References","value":"<a@x> <b@x>"}]}}"#)?)
+    let o = std.json.object()
+    push_headers(mut o, message)
+    assert mcpg.j.compact(o.finish()) == r#"{"from":"meera.iyer@example.org","bcc":"audit@example.org","replyTo":"desk@example.org","inReplyTo":"<a@x>"}"#
+    let empty = std.json.object()
+    push_headers(mut empty, mcpg.gmail.client.message_of(std.json.Value.parse(r#"{"id":"m","threadId":"t"}"#)?))
+    assert mcpg.j.compact(empty.finish()) == "{}"
+    assert header_fields().len() == 9
+}
+
+test "the text body comes from the message body, else the first text/plain part at any depth" {
+    let direct = std.json.Value.parse(r#"{"payload":{"body":{"data":"@D@"}}}"#.replace("@D@", mcpg.files.base64url("Short note — thanks")))?
+    assert mcpg.gmail.client.text_body(direct) == .Some("Short note — thanks")
+    let nested = std.json.Value.parse(r#"{"payload":{"parts":[{"mimeType":"multipart/alternative","parts":[{"mimeType":"text/plain","body":{"data":"@D@"}},{"mimeType":"text/html","body":{"data":"@H@"}}]},{"mimeType":"application/pdf","body":{"attachmentId":"att-1"}}]}}"#.replace("@D@", mcpg.files.base64url("Nested text")).replace("@H@", mcpg.files.base64url("<b>Nested</b>")))?
+    assert mcpg.gmail.client.text_body(nested) == .Some("Nested text")
+    assert mcpg.gmail.client.html_body(nested) == .Some("<b>Nested</b>")
+    assert mcpg.gmail.client.html_body(direct) == .None
+    assert mcpg.gmail.client.text_body(std.json.Value.parse(r#"{"id":"m"}"#)?) == .None
+    assert mcpg.gmail.client.text_body(std.json.Value.parse(r#"{"payload":{"parts":[{"mimeType":"text/html","body":{"data":"eA"}}]}}"#)?) == .None
+}
+
+test "a converted message drops empty fields and keeps the part tree" {
+    let converted = mcpg.gmail.client.message_of(std.json.Value.parse(planning_message("18f3a2b4c5d6e7f8"))?)
+    assert mcpg.j.keys(converted) == ["id", "threadId", "labelIds", "snippet", "internalDate", "sizeEstimate", "payload"]
+    let payload = mcpg.j.get(converted, "payload") ?? mcpg.j.null()
+    assert mcpg.j.keys(payload) == ["headers", "mimeType", "body", "parts"]
+    assert mcpg.j.compact(mcpg.j.get(payload, "body") ?? mcpg.j.null()) == r#"{"size":0}"#
+    let parts = mcpg.j.items(mcpg.j.get(payload, "parts") ?? mcpg.j.null())
+    assert mcpg.j.keys(parts[0]) == ["partId", "mimeType", "body"]
+    let bare = mcpg.gmail.client.message_of(std.json.Value.parse(r#"{"snippet":"","sizeEstimate":0,"labelIds":[],"payload":{"headers":[],"parts":[]}}"#)?)
+    assert mcpg.j.compact(bare) == r#"{"id":"","threadId":"","labelIds":[],"payload":{}}"#
+}
+
+test "a batch fetch reports each message, keeps going past a failure, and counts both" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6e7f8", 200, planning_message("18f3a2b4c5d6e7f8"))
+        http.ClientStubCtrl.on_get("$PATH/messages/18f3a2b4c5d6dead", 404, r#"{"error":{"code":404,"message":"Requested entity was not found."}}"#)
+        let reply = run_tool("gmail_get_messages_batch", r#"{"accountId":"reader","messageIds":["18f3a2b4c5d6e7f8","18f3a2b4c5d6dead"],"format":"metadata","metadataHeaders":["Subject"]}"#)?
+        assert !reply.is_error
+        let data = std.json.Value.parse(reply.text)?
+        assert mcpg.j.keys(data) == ["total", "successCount", "failCount", "messages"]
+        assert mcpg.j.get_i64(data, "total") == .Some(2) && mcpg.j.get_i64(data, "successCount") == .Some(1) && mcpg.j.get_i64(data, "failCount") == .Some(1)
+        let messages = mcpg.j.items(mcpg.j.get(data, "messages") ?? mcpg.j.null())
+        assert mcpg.j.keys(messages[0]) == ["id", "success", "message"]
+        let first = mcpg.j.get(messages[0], "message") ?? mcpg.j.null()
+        assert mcpg.j.keys(first) == ["id", "threadId", "labelIds", "snippet", "from", "to", "cc", "subject", "date", "messageId", "headers", "body"]
+        assert mcpg.j.compact(messages[1]) == r#"{"id":"18f3a2b4c5d6dead","success":false,"error":"Requested entity was not found."}"#
+        assert http.ClientStubCtrl.requests()[0].url == "$API/messages/18f3a2b4c5d6e7f8?format=metadata&metadataHeaders=Subject"
+    }
+}
+
+test "a batch fetch stops at fifty messages and reports a missing token per message" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let ids: Vec<str> = []
+        for n in 0..60 { ids.push("18f3a2b4c5d6e$n") }
+        http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 200, body: std.bytes.of_str(r#"{"id":"x","threadId":"y"}"#) }))
+        let args = mcpg.j.compact(mcpg.j.obj([("accountId", mcpg.j.s("reader")), ("messageIds", mcpg.j.strs(ids))]))
+        let reply = std.json.Value.parse(run_tool("gmail_get_messages_batch", args)?.text)?
+        assert mcpg.j.get_i64(reply, "total") == .Some(50) && mcpg.j.get_i64(reply, "successCount") == .Some(50)
+        assert http.ClientStubCtrl.request_count() == 50
+
+        mcpg.Tokens.remove("acct-arjun")?
+        let without = std.json.Value.parse(run_tool("gmail_get_messages_batch", r#"{"accountId":"reader","messageIds":["a1","b2"]}"#)?.text)?
+        assert mcpg.j.get_i64(without, "failCount") == .Some(2)
+        assert mcpg.j.compact(mcpg.j.items(mcpg.j.get(without, "messages") ?? mcpg.j.null())[1]) == r#"{"id":"b2","success":false,"error":"No token found for account acct-arjun"}"#
+    }
+}
+
+test "a thread lists each message with headers, snippet and body" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let thread = r#"{"id":"18f3a2b4c5d60000","historyId":"4411","messages":[@M@,{"id":"18f3a2b4c5d6e7f9","threadId":"18f3a2b4c5d60000","snippet":"Sounds good","payload":{"headers":[{"name":"From","value":"priya.nair@example.org"},{"name":"In-Reply-To","value":"<CAF1x9k@mail.example.org>"}],"body":{"size":11,"data":"@B@"}}}]}"#
+            .replace("@M@", planning_message("18f3a2b4c5d6e7f8"))
+            .replace("@B@", mcpg.files.base64url("Sounds good"))
+        http.ClientStubCtrl.on_get("$PATH/threads/18f3a2b4c5d60000", 200, thread)
+        let reply = run_tool("gmail_get_thread", r#"{"accountId":"reader","threadId":"18f3a2b4c5d60000"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"id":"18f3a2b4c5d60000","messages":[{"id":"18f3a2b4c5d6e7f8","from":"Meera Iyer <meera.iyer@example.org>","to":"priya.nair@example.org","cc":"dev.leads@example.org","subject":"Thursday planning","date":"Mon, 10 Jun 2024 09:15:00 +0530","messageId":"<CAF1x9k@mail.example.org>","snippet":"Agenda for Thursday","body":"Agenda for Thursday"},{"id":"18f3a2b4c5d6e7f9","from":"priya.nair@example.org","inReplyTo":"<CAF1x9k@mail.example.org>","snippet":"Sounds good","body":"Sounds good"}]}"#
+        assert http.ClientStubCtrl.requests()[0].url == "$API/threads/18f3a2b4c5d60000?format=full"
+    }
+}
+
+test "a thread read forwards metadataHeaders, and a thread with no messages shows only its id" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/threads/18f3a2b4c5d60000", 200, r#"{"id":"18f3a2b4c5d60000"}"#)
+        let reply = run_tool("gmail_get_thread", r#"{"accountId":"reader","threadId":"18f3a2b4c5d60000","format":"metadata","metadataHeaders":["References"]}"#)?
+        assert reply.text == "{\n  \"id\": \"18f3a2b4c5d60000\"\n}"
+        assert http.ClientStubCtrl.requests()[0].url == "$API/threads/18f3a2b4c5d60000?format=metadata&metadataHeaders=References"
+    }
+}
+
+test "Google's failures are classified by their message, as the TypeScript server did" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/messages/gone", 404, r#"{"error":{"code":404,"message":"Requested entity was not found."}}"#)
+        http.ClientStubCtrl.on_get("$PATH/messages/quota", 429, r#"{"error":{"code":429,"message":"User-rate limit exceeded: quota reached."}}"#)
+        http.ClientStubCtrl.on_get("$PATH/messages/creds", 401, r#"{"error":{"code":401,"message":"Invalid Credentials"}}"#)
+        http.ClientStubCtrl.on_get("$PATH/messages/html", 502, "<html>Bad Gateway</html>")
+        let gone = run_tool("gmail_get_message", r#"{"accountId":"reader","messageId":"gone"}"#)?
+        assert gone.is_error
+        assert gone.text == "{\n  \"code\": \"MESSAGE_NOT_FOUND\",\n  \"message\": \"Requested entity was not found.\",\n  \"details\": {\n    \"originalError\": \"Requested entity was not found.\"\n  }\n}"
+        assert mcpg.testkit.code_of(run_tool("gmail_get_message", r#"{"accountId":"reader","messageId":"quota"}"#)?) == "RATE_LIMITED"
+        let creds = run_tool("gmail_get_message", r#"{"accountId":"reader","messageId":"creds"}"#)?
+        assert creds.text == "{\n  \"code\": \"UNKNOWN_ERROR\",\n  \"message\": \"Invalid Credentials\"\n}"
+        assert mcpg.testkit.compact(run_tool("gmail_get_message", r#"{"accountId":"reader","messageId":"html"}"#)?) == r#"{"code":"UNKNOWN_ERROR","message":"Request failed with status code 502"}"#
+    }
+}
+
+test "a missing stored token is reported through the same classification" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        mcpg.Tokens.remove("acct-arjun")?
+        let reply = run_tool("gmail_list_labels", r#"{"accountId":"reader"}"#)?
+        assert reply.is_error
+        assert mcpg.testkit.compact(reply) == r#"{"code":"UNKNOWN_ERROR","message":"No token found for account acct-arjun"}"#
+    }
+}

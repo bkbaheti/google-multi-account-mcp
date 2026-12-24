@@ -1,0 +1,95 @@
+/// Where OAuth tokens are kept. Tools ask the `Tokens` service; the program root decides
+/// whether that is the system keychain, an encrypted file, or memory in tests.
+namespace mcpg
+
+@derive(Eq, Show)
+pub struct TokenData {
+    pub access_token: str
+    pub refresh_token: str
+    /// Unix time in milliseconds.
+    pub expires_at: u64
+    pub scopes: Vec<str> = []
+}
+
+pub service Tokens {
+    /// The stored token for an account, or `None` when there is none.
+    fn load(account_id: str) -> Option<TokenData> fails { Failure };
+    fn save(account_id: str, token: TokenData) fails { Failure };
+    /// Forgets the account's token. A missing token is not an error.
+    fn remove(account_id: str) fails { Failure };
+    /// `"keychain"` or `"encrypted-file"`.
+    fn kind() -> str;
+}
+
+/// The token as JSON, with the field names the TypeScript server stored.
+pub fn TokenData.to_value(t: TokenData) -> std.json.Value {
+    mcpg.j.obj([
+        ("accessToken", mcpg.j.s(t.access_token)),
+        ("refreshToken", mcpg.j.s(t.refresh_token)),
+        ("expiresAt", mcpg.j.u(t.expires_at)),
+        ("scopes", mcpg.j.strs(t.scopes)),
+    ])
+}
+
+/// Reads a stored token. `None` when a required field is missing.
+pub fn TokenData.from_value(v: std.json.Value) -> Option<TokenData> {
+    let .Some(access_token) = mcpg.j.get_str(v, "accessToken") else { return .None }
+    let .Some(refresh_token) = mcpg.j.get_str(v, "refreshToken") else { return .None }
+    let expires_at = (mcpg.j.get_f64(v, "expiresAt") ?? 0.0).to_u64()
+    .Some(TokenData { access_token, refresh_token, expires_at, scopes: mcpg.j.texts(v, "scopes") })
+}
+
+priv struct MemoryTokens {
+    ids: Vec<str> = []
+    tokens: Vec<TokenData> = []
+}
+
+priv fn memory_new() -> std.sync.Shared<std.sync.Mutex<MemoryTokens>> {
+    std.sync.Shared.new_mutex(MemoryTokens {})
+}
+
+/// Tokens held in memory, for tests.
+pub layer Tokens.Memory: Tokens {
+    let store: std.sync.Shared<std.sync.Mutex<MemoryTokens>> = memory_new()
+
+    fn load(account_id: str) -> Option<TokenData> {
+        std.sync.Shared.with_mutex(store) { mut st =>
+            let found: Option<TokenData> = .None
+            for n in 0..st.ids.len() {
+                if st.ids[n] == account_id { found = .Some(st.tokens[n].clone()) }
+            }
+            found
+        }
+    }
+    fn save(account_id: str, token: TokenData) {
+        std.sync.Shared.with_mutex(store) { mut st =>
+            let ids: Vec<str> = []
+            let tokens: Vec<TokenData> = []
+            for n in 0..st.ids.len() {
+                if st.ids[n] != account_id {
+                    ids.push(st.ids[n].clone())
+                    tokens.push(st.tokens[n].clone())
+                }
+            }
+            ids.push(account_id.clone())
+            tokens.push(token.clone())
+            st.ids = ids
+            st.tokens = tokens
+        }
+    }
+    fn remove(account_id: str) {
+        std.sync.Shared.with_mutex(store) { mut st =>
+            let ids: Vec<str> = []
+            let tokens: Vec<TokenData> = []
+            for n in 0..st.ids.len() {
+                if st.ids[n] != account_id {
+                    ids.push(st.ids[n].clone())
+                    tokens.push(st.tokens[n].clone())
+                }
+            }
+            st.ids = ids
+            st.tokens = tokens
+        }
+    }
+    fn kind() -> str { "memory" }
+}
