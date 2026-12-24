@@ -52,8 +52,8 @@ const accounts = [
 // Writes a token file in the format both servers read.
 function writeToken(tokensDir, account) {
   const salt = randomBytes(32);
-  // A 12-byte nonce, which both servers read.
-  const iv = randomBytes(12);
+  // The TypeScript server writes a 16-byte nonce and the Blood server a 12-byte one. Each reads both.
+  const iv = randomBytes(account.alias === 'work' ? 16 : 12);
   const key = pbkdf2Sync('parity-passphrase', salt, 100000, 32, 'sha256');
   const cipher = createCipheriv('aes-256-gcm', key, iv);
   const token = {

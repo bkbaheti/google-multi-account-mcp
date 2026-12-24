@@ -96,8 +96,8 @@ Three settings are new:
   that another program created. A secret is passed to the tool on standard input, never on
   its command line.
 - **Encrypted file.** One file per account in `~/.config/mcp-google/tokens`, readable only
-  by you. The format is the TypeScript server's with a 12-byte nonce, which that server
-  reads too.
+  by you. The format is the TypeScript server's. Files it wrote are read as they are. New
+  files use a 12-byte nonce, which the TypeScript server reads too.
 
 ## What differs from the TypeScript server
 
@@ -132,7 +132,7 @@ Replies match byte for byte on everything the parity check covers, on macOS and 
 |---|---|
 | `src/main.blood`, `src/proto.blood`, `src/request_log.blood` | The event loop, the MCP protocol, the optional request log |
 | `src/google_tools.blood`, `src/oauth.blood`, `src/auth.blood` | Account tools, the PKCE flow, access tokens |
-| `src/tokens.blood`, `src/token_stores.blood` | Token storage |
+| `src/tokens.blood`, `src/token_stores.blood`, `src/legacy_gcm.blood` | Token storage |
 | `src/caps.blood`, `src/errors.blood`, `src/validate.blood` | Capabilities, structured errors, argument checks |
 | `src/gmail`, `src/drive`, `src/calendar` | One folder per Google service: REST calls and tools |
 | `src/catalog` | Tool names, descriptions and argument schemas |

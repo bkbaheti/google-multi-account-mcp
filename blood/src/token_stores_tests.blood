@@ -18,11 +18,22 @@ test "a damaged file is refused with a reason" {
     assert (try decrypt("a:b:c:*", "p")) == .Err(mcpg.Failure { message: "Invalid encrypted data format" })
 }
 
-test "a file with the TypeScript server's 16-byte nonce is refused by name" {
-    let ones: Vec<u8> = Vec.filled(16, 1)
-    let sixteen = mcpg.files.base64(ones)
-    let legacy = "${mcpg.files.base64(salt())}:$sixteen:$sixteen:AAAA"
-    assert (try decrypt(legacy, "p")) == .Err(mcpg.Failure { message: "Unsupported token file: it uses a 16-byte nonce" })
+/// A token file written by the TypeScript server (Node's crypto, 16-byte nonce).
+priv const TYPESCRIPT_FILE: str = "vqCuGk4O6KMv/j21mS0r4nIUJiVsp0Z+C+uBrpvSxZs=:SojS6OV3I3UwALcqDaiWlQ==:8KiH9KLYGKsmopW5hXP3gQ==:f9AQ7o8hf5fTJVX0ahrUtLQVdfD50z+owIgAWOloAQb/VaPERczHF94RdXAl0Q7uhM4EVlMB1ljBs+IeAoROiH3wLjyBtN2kNkWdUoZmDp3Mqc661b8ZXWfyh6C1N5gaUR4cJmzXDxvzAvK1xx4pNwKdekQ57N2VHo/KY4oNFpXQNaglqUFqdxoJOvFeIWfmCYRt9gwYKJZBcQLiYFBG/PMyNWPX9msosR/mn1mra9rHwmw1gXgGo/4D3Q4SvAv0TiGHbXsFuxQN17Pd/neRGi8e7xH/AOHoJjE="
+
+test "a token file the TypeScript server wrote is read, and only with its passphrase" {
+    let plain = decrypt(TYPESCRIPT_FILE, "correct horse")?
+    assert plain == r#"{"accountId":"6f1d2c3b-4a59-4e68-9b7a-0c1d2e3f4a5b","token":{"accessToken":"ya29.a0AfB_legacy","refreshToken":"1//0gLegacyRefresh","expiresAt":1798114396726,"scopes":["https://www.googleapis.com/auth/gmail.readonly"]}}"#
+    assert (try decrypt(TYPESCRIPT_FILE, "battery staple")) == .Err(mcpg.Failure { message: "Could not decrypt the token" })
+}
+
+test "the file store loads a TypeScript-written file for its own account" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, mcpg.Tokens.File("/tokens", "correct horse") } {
+        std.sys.Fs.make_dir_all("/tokens")?
+        std.sys.write_text(file_path("/tokens", "6f1d2c3b-4a59-4e68-9b7a-0c1d2e3f4a5b"), TYPESCRIPT_FILE)?
+        let token = mcpg.Tokens.load("6f1d2c3b-4a59-4e68-9b7a-0c1d2e3f4a5b")? ?? mcpg.TokenData { access_token: "", refresh_token: "", expires_at: 0 }
+        assert token.access_token == "ya29.a0AfB_legacy" && token.refresh_token == "1//0gLegacyRefresh" && token.expires_at == 1798114396726
+    }
 }
 
 test "token files are named by a hash of the account ID" {

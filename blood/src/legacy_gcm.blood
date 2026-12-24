@@ -1,0 +1,199 @@
+/// AES-256-GCM decryption for token files the TypeScript server wrote. Those files use a
+/// 16-byte nonce, which the standard library's AES-GCM refuses, so this module carries its
+/// own AES block cipher and GHASH. It only ever decrypts a local file under a key the same
+/// machine derives, and it is table-based: do not reuse it where timing matters.
+namespace mcpg.stores.legacy
+
+priv const SBOX: [u8; 256] = [
+    99, 124, 119, 123, 242, 107, 111, 197, 48, 1, 103, 43, 254, 215, 171, 118,
+    202, 130, 201, 125, 250, 89, 71, 240, 173, 212, 162, 175, 156, 164, 114, 192,
+    183, 253, 147, 38, 54, 63, 247, 204, 52, 165, 229, 241, 113, 216, 49, 21,
+    4, 199, 35, 195, 24, 150, 5, 154, 7, 18, 128, 226, 235, 39, 178, 117,
+    9, 131, 44, 26, 27, 110, 90, 160, 82, 59, 214, 179, 41, 227, 47, 132,
+    83, 209, 0, 237, 32, 252, 177, 91, 106, 203, 190, 57, 74, 76, 88, 207,
+    208, 239, 170, 251, 67, 77, 51, 133, 69, 249, 2, 127, 80, 60, 159, 168,
+    81, 163, 64, 143, 146, 157, 56, 245, 188, 182, 218, 33, 16, 255, 243, 210,
+    205, 12, 19, 236, 95, 151, 68, 23, 196, 167, 126, 61, 100, 93, 25, 115,
+    96, 129, 79, 220, 34, 42, 144, 136, 70, 238, 184, 20, 222, 94, 11, 219,
+    224, 50, 58, 10, 73, 6, 36, 92, 194, 211, 172, 98, 145, 149, 228, 121,
+    231, 200, 55, 109, 141, 213, 78, 169, 108, 86, 244, 234, 101, 122, 174, 8,
+    186, 120, 37, 46, 28, 166, 180, 198, 232, 221, 116, 31, 75, 189, 139, 138,
+    112, 62, 181, 102, 72, 3, 246, 14, 97, 53, 87, 185, 134, 193, 29, 158,
+    225, 248, 152, 17, 105, 217, 142, 148, 155, 30, 135, 233, 206, 85, 40, 223,
+    140, 161, 137, 13, 191, 230, 66, 104, 65, 153, 45, 15, 176, 84, 187, 22,
+]
+
+priv fn sub(b: u32) -> u32 { SBOX[b.to_u64()].to_u32() }
+
+priv fn sub_word(w: u32) -> u32 {
+    (sub((w >> 24) & 255) << 24) | (sub((w >> 16) & 255) << 16) | (sub((w >> 8) & 255) << 8) | sub(w & 255)
+}
+
+/// Multiplies by x in GF(2^8).
+priv fn xtime(b: u32) -> u32 {
+    let doubled = (b << 1) & 255
+    if (b & 128) != 0 { doubled ^ 27 } else { doubled }
+}
+
+/// The 60 round-key words of AES-256.
+priv fn expand_key(key: [u8]) -> Vec<u32> {
+    let words: Vec<u32> = []
+    for n in 0..8 {
+        let at = n * 4
+        words.push((key[at].to_u32() << 24) | (key[at + 1].to_u32() << 16) | (key[at + 2].to_u32() << 8) | key[at + 3].to_u32())
+    }
+    let rcon: u32 = 1
+    for n in 8..60 {
+        let temp = words[n - 1]
+        if n % 8 == 0 {
+            temp = sub_word((temp << 8) | (temp >> 24)) ^ (rcon << 24)
+            rcon = xtime(rcon)
+        } else if n % 8 == 4 {
+            temp = sub_word(temp)
+        }
+        words.push(words[n - 8] ^ temp)
+    }
+    words
+}
+
+priv fn add_round_key(mut state: Vec<u32>, words: Vec<u32>, round: u64) {
+    for column in 0..4 {
+        let w = words[round * 4 + column]
+        state[column * 4] = state[column * 4] ^ ((w >> 24) & 255)
+        state[column * 4 + 1] = state[column * 4 + 1] ^ ((w >> 16) & 255)
+        state[column * 4 + 2] = state[column * 4 + 2] ^ ((w >> 8) & 255)
+        state[column * 4 + 3] = state[column * 4 + 3] ^ (w & 255)
+    }
+}
+
+priv fn sub_and_shift(state: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(16, 0)
+    for column in 0..4 {
+        for row in 0..4 { out[column * 4 + row] = sub(state[((column + row) % 4) * 4 + row]) }
+    }
+    out
+}
+
+priv fn mix_columns(mut state: Vec<u32>) {
+    for column in 0..4 {
+        let a0 = state[column * 4]
+        let a1 = state[column * 4 + 1]
+        let a2 = state[column * 4 + 2]
+        let a3 = state[column * 4 + 3]
+        state[column * 4] = xtime(a0) ^ (xtime(a1) ^ a1) ^ a2 ^ a3
+        state[column * 4 + 1] = a0 ^ xtime(a1) ^ (xtime(a2) ^ a2) ^ a3
+        state[column * 4 + 2] = a0 ^ a1 ^ xtime(a2) ^ (xtime(a3) ^ a3)
+        state[column * 4 + 3] = (xtime(a0) ^ a0) ^ a1 ^ a2 ^ xtime(a3)
+    }
+}
+
+/// Encrypts one 16-byte block under the expanded key.
+pub fn encrypt_block(words: Vec<u32>, block: [u8]) -> Vec<u8> {
+    let state: Vec<u32> = []
+    for n in 0..16 { state.push(block[n].to_u32()) }
+    add_round_key(mut state, words, 0)
+    for round in 1..14 {
+        state = sub_and_shift(state)
+        mix_columns(mut state)
+        add_round_key(mut state, words, round)
+    }
+    state = sub_and_shift(state)
+    add_round_key(mut state, words, 14)
+    let out: Vec<u8> = []
+    for n in 0..16 { out.push(state[n].to_u8()) }
+    out
+}
+
+/// A 128-bit value as two halves, most significant first.
+@derive(Copy, Eq)
+priv struct Block {
+    hi: u64
+    lo: u64
+}
+
+priv fn block_of(bytes: [u8], at: u64) -> Block {
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for n in 0..8 {
+        let a = at + n
+        let b = at + 8 + n
+        hi = (hi << 8) | (if a < bytes.len() { bytes[a].to_u64() } else { 0 })
+        lo = (lo << 8) | (if b < bytes.len() { bytes[b].to_u64() } else { 0 })
+    }
+    Block { hi, lo }
+}
+
+priv fn bytes_of(b: Block) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in 0..8 { out.push(((b.hi >> ((7 - n) * 8)) & 255).to_u8()) }
+    for n in 0..8 { out.push(((b.lo >> ((7 - n) * 8)) & 255).to_u8()) }
+    out
+}
+
+/// Multiplies two blocks in GF(2^128) as GCM defines it (NIST SP 800-38D, algorithm 1).
+priv fn multiply(x: Block, y: Block) -> Block {
+    let z = Block { hi: 0, lo: 0 }
+    let v = y
+    for n in 0..128 {
+        let bit = if n < 64 { (x.hi >> (63 - n)) & 1 } else { (x.lo >> (127 - n)) & 1 }
+        if bit == 1 { z = Block { hi: z.hi ^ v.hi, lo: z.lo ^ v.lo } }
+        let carry = v.lo & 1
+        v = Block { hi: v.hi >> 1, lo: (v.lo >> 1) | ((v.hi & 1) << 63) }
+        if carry == 1 { v = Block { hi: v.hi ^ 16_212_958_658_533_785_600, lo: v.lo } }
+    }
+    z
+}
+
+/// Folds `data`, padded with zeros to whole blocks, into the running hash.
+priv fn absorb(h: Block, y: Block, data: [u8]) -> Block {
+    let acc = y
+    let at: u64 = 0
+    while at < data.len() {
+        let x = block_of(data, at)
+        acc = multiply(Block { hi: acc.hi ^ x.hi, lo: acc.lo ^ x.lo }, h)
+        at += 16
+    }
+    acc
+}
+
+priv fn increment(counter: Block) -> Block {
+    let low = (counter.lo & 4_294_967_295)
+    let next = if low == 4_294_967_295 { 0 } else { low + 1 }
+    Block { hi: counter.hi, lo: (counter.lo & 18_446_744_069_414_584_320) | next }
+}
+
+/// Decrypts AES-256-GCM with a nonce of any length and no associated data. `None` when the
+/// key is not 32 bytes or the tag does not match.
+pub fn open(key: [u8], nonce: [u8], cipher: [u8], tag: [u8]) -> Option<Vec<u8>> {
+    if key.len() != 32 || tag.len() != 16 || nonce.len() == 0 { return .None }
+    let words = expand_key(key)
+    let zero: Vec<u8> = Vec.filled(16, 0)
+    let h = block_of(encrypt_block(words, zero), 0)
+    let nothing = Block { hi: 0, lo: 0 }
+    let j0 = if nonce.len() == 12 {
+        let first = block_of(nonce, 0)
+        Block { hi: first.hi, lo: (first.lo & 18_446_744_069_414_584_320) | 1 }
+    } else {
+        multiply(Block { hi: absorb(h, nothing, nonce).hi, lo: absorb(h, nothing, nonce).lo ^ (nonce.len() * 8) }, h)
+    }
+    let hashed = absorb(h, nothing, cipher)
+    let sealed = multiply(Block { hi: hashed.hi, lo: hashed.lo ^ (cipher.len() * 8) }, h)
+    let mask = block_of(encrypt_block(words, bytes_of(j0)), 0)
+    let expected = bytes_of(Block { hi: sealed.hi ^ mask.hi, lo: sealed.lo ^ mask.lo })
+    let difference: u8 = 0
+    for n in 0..16 { difference = difference | (expected[n] ^ tag[n]) }
+    if difference != 0 { return .None }
+
+    let plain: Vec<u8> = []
+    let counter = j0
+    let at: u64 = 0
+    while at < cipher.len() {
+        counter = increment(counter)
+        let stream = encrypt_block(words, bytes_of(counter))
+        for n in 0..16 {
+            if at + n < cipher.len() { plain.push(cipher[at + n] ^ stream[n]) }
+        }
+        at += 16
+    }
+    .Some(plain)
+}

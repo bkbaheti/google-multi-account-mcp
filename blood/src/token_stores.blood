@@ -29,8 +29,8 @@ pub fn encrypt(data: str, passphrase: str, salt: [u8], nonce: [u8]) -> str fails
     "${mcpg.files.base64(salt)}:${mcpg.files.base64(nonce)}:${mcpg.files.base64(bytes[split..])}:${mcpg.files.base64(bytes[..split])}"
 }
 
-/// Reverses `encrypt`. Fails on a wrong passphrase, a damaged file, or a file the TypeScript
-/// server wrote with its 16-byte nonce, which Blood's AES-GCM does not accept.
+/// Reverses `encrypt`, and also reads files the TypeScript server wrote with its 16-byte
+/// nonce. Fails on a wrong passphrase or a damaged file.
 pub fn decrypt(text: str, passphrase: str) -> str fails { mcpg.Failure } {
     let parts = text.trim().split(":")
     if parts.len() != 4 { fail broken("Invalid encrypted data format") }
@@ -39,7 +39,11 @@ pub fn decrypt(text: str, passphrase: str) -> str fails { mcpg.Failure } {
     let .Some(tag) = mcpg.files.base64_decode(parts[2]) else { fail broken("Invalid encrypted data format") }
     let .Some(body) = mcpg.files.base64_decode(parts[3]) else { fail broken("Invalid encrypted data format") }
     let key = derive_key(passphrase, salt)?
-    if nonce.len() != NONCE_LENGTH { fail broken("Unsupported token file: it uses a ${nonce.len()}-byte nonce") }
+    if nonce.len() != NONCE_LENGTH {
+        // A file the TypeScript server wrote: it used a 16-byte nonce.
+        let .Some(bytes) = mcpg.stores.legacy.open(key, nonce, body, tag) else { fail broken("Could not decrypt the token") }
+        return try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail broken("Could not decrypt the token") }
+    }
     let sealed = std.bytes.Bytes.with_capacity(body.len() + tag.len())
     sealed.push_bytes(body)
     sealed.push_bytes(tag)
