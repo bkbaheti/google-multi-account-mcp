@@ -176,7 +176,7 @@ npm-installable MCP server for multi-Google-account access. Supports: Gmail, Goo
 
 ## Cold Start Protocol
 1. Read this file (CLAUDE.md)
-2. Read `docs/TASKS.md` for current state
+2. Read `docs/TASKS.md` for current state. Its first section, **"Backlog — identified from real use, not scheduled"**, holds future improvements and TODOs (e.g. a `gmail_forward_message` tool). Add new ideas there.
 3. **Announce context** - Start your first message with a brief status:
    ```
    **Session Context:**

@@ -1,5 +1,51 @@
 # Tasks
 
+## Backlog — identified from real use, not scheduled
+
+Noted 2026-12-21 while using the connector from another session to find a set of emails and
+send them to a colleague. Nothing here has been started. Each item says what happened, then
+what to build. Triage before picking one up.
+
+- [ ] **`gmail_forward_message`: there is no way to forward an email.** To pass on 9 emails with
+  8 attachments, the only route was: `gmail_bulk_save_attachments` to local disk, then
+  `gmail_create_draft_with_attachment` with `filePath`s, then `gmail_send_draft`, then delete the
+  local copies. The bytes went through disk and the agent, and the originals' headers and bodies
+  had to be retyped into a summary. Proposal:
+  - `gmail_forward_message({ accountId, messageIds: string[], to, cc?, bcc?, note?, mode })`
+    makes a **draft**, then reuses the `gmail_send_draft` confirm gate. It never sends directly.
+  - `mode: "inline"` (one message): the Gmail-style `---------- Forwarded message ---------`
+    block (From/Date/Subject/To/Cc), the original body (text + HTML), and the original
+    attachments, fetched server-side with `messages.attachments.get`. Subject `Fwd: <original>`.
+  - `mode: "attach"` (one or many messages): each original as a `message/rfc822` part, from
+    `format: "raw"`. This is the "bundle several emails into one" case. Check the 25 MB Gmail limit
+    before building and fail with a clear error naming the message IDs that push it over.
+  - Related, and smaller: let `gmail_create_draft_with_attachment` take
+    `{ messageId, filename }` as an attachment source, next to `data`/`filePath`, so attaching
+    from an existing email never touches disk.
+  - The existing `forward` field on filters (`gmail-tools.ts` ~1315) is a Gmail settings
+    feature, not this. Don't conflate them.
+- [ ] **`invalid_grant` comes back as `UNKNOWN_ERROR` with message `invalid_grant`.** An account
+  whose refresh token had expired or been revoked looked like a server bug. `errorToResponse` in
+  `src/errors/index.ts` (fallthrough ~line 534) maps 403/429 but not this. Add an `AUTH_EXPIRED`
+  code (or reuse an existing auth code if one fits) whose message names the account and says to
+  run `google_reauth_account`. Test it with a mocked `invalid_grant` from the token refresh.
+- [ ] **Search returns only IDs, so every search needs a second batch call.** Every lookup this
+  session was `gmail_search_messages` → `gmail_get_messages_batch(format: "metadata")` just to
+  see From/Subject/Date. Add `includeMetadata: true` (or `fields`) to search, returning
+  id/threadId/from/subject/date/snippet per hit.
+- [ ] **`gmail_get_messages_batch` metadata output is bloated.** Each message carries
+  `from`/`subject`/`date` at top level **and** the same values again in a `headers` array, plus
+  `labelIds`. 40 messages came to ~50 KB, over the tool-result limit, so it was written to a file
+  and needed a script to read. When `metadataHeaders` is given, return the echoed `headers`
+  *or* the top-level fields, not both, and consider a `compact: true` that drops
+  `labelIds`/`snippet`.
+- [ ] **Some messages come back with no body in `format: "full"`. Needs a repro first.**
+  Two automated notices (sender on a bulk-mail relay) had a `snippet` but no `body` at all.
+  Likely cause, not yet confirmed: `getHtmlBody` (`src/gmail/client.ts` ~1099) only looks inside
+  `payload.parts`, so a **single-part `text/html`** message, with the content in
+  `payload.body.data` and no `parts`, yields nothing. Check `getTextBody`'s single-part handling
+  too. Then fix both and add a unit test with a single-part HTML payload.
+
 ## Event colours (COMPLETED — v0.10.0)
 
 Reported from another session: the connector returned no `colorId`, so a colour set in the
