@@ -239,7 +239,7 @@ This CLAUDE.md contains inlined spec sections that may evolve.
 
 Two things ship from this repo by unrelated mechanisms, and neither is discoverable from the files:
 
-- **The website** (https://multiaccountgooglemcp.procedure.tech/) deploys **automatically from `master`** via Cloudflare. The connection lives in the Cloudflare dashboard — there is **no** deploy workflow, no `wrangler.toml`, no `CNAME` in this repo. Searching for one is a dead end; that has already cost a full investigation once.
+- **The website** (https://multiaccountgooglemcp.procedure.tech/) deploys **automatically from `main`** via Cloudflare. The connection lives in the Cloudflare dashboard — there is **no** deploy workflow, no `wrangler.toml`, no `CNAME` in this repo. Searching for one is a dead end; that has already cost a full investigation once.
 - **The npm package** publishes from `.github/workflows/publish.yml`, triggered by pushing a `v*` tag. It publishes to `latest`, not `beta`.
 
 Do not trust the branch `origin/cloudflare/workers-autoconfig` or the commits mentioning Cloudflare Pages/Workers — all three describe paths that are not in use. `docs/DEPLOYMENT.md` explains why.
@@ -283,7 +283,7 @@ After pushing a `v*` tag and seeing the workflow go green, you are not finished:
 3. **If the site content changed**, confirm the deploy landed:
    `curl -s https://multiaccountgooglemcp.procedure.tech/ | grep softwareVersion`
    Bump `site/index.html` (`softwareVersion` in the JSON-LD, and the release-notes block)
-   *after* the npm tag is out, never before — the site auto-deploys from `master`, so an
+   *after* the npm tag is out, never before — the site auto-deploys from `main`, so an
    early bump advertises a version nobody can install.
 4. **Updating a local install right after a release needs `--prefer-online`**:
    `npm i -g --prefer-online @procedure-tech/mcp-google@<version>`. Without it the same

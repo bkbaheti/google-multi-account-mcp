@@ -6,7 +6,7 @@ Two things ship from this repo, by two unrelated mechanisms. Neither is obvious 
 
 **Live at: https://multiaccountgooglemcp.procedure.tech/**
 
-Hosted on **Cloudflare**, deploying **automatically from `master`**. Push to `master` and the site updates within about a minute — no tag, no manual step, no approval.
+Hosted on **Cloudflare**, deploying **automatically from `main`**. Push to `main` and the site updates within about a minute — no tag, no manual step, no approval.
 
 **The connection is configured in the Cloudflare dashboard, not in this repo.** There is no `wrangler.toml`, no deploy workflow, no `CNAME` file, and nothing under `.github/workflows` that touches `site/`. If you go looking for the deploy config in the repo you will not find it — that is expected, not a bug.
 
@@ -108,7 +108,7 @@ this is the canonical page.
    release-notes block) and push, then confirm the Cloudflare deploy landed:
    `curl -s https://multiaccountgooglemcp.procedure.tech/ | grep softwareVersion`
 
-   Do this **after** the npm tag is out, never before. The site auto-deploys from `master`, so an
+   Do this **after** the npm tag is out, never before. The site auto-deploys from `main`, so an
    early bump advertises a version nobody can install yet.
 
 There is no dist-tag step. `latest` is the only tag and `npm publish` sets it; see above for why a
