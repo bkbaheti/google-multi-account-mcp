@@ -1,0 +1,183 @@
+/// The Drive tools: capability gates, confirmation gates, and the reply for each call.
+namespace mcpg.drive
+
+/// How many characters `drive_get_file_content` returns unless told otherwise.
+priv const DEFAULT_PREVIEW_MAX_CHARS: f64 = 10000.0
+
+/// The gate for Drive reads. `files.get`, `files.export`, `files.list`, `comments.list` and
+/// `replies.list` accept `drive.readonly` or `drive.file`, so `drive:appfiles` is enough for
+/// files this server created. A file shared by someone else can still be out of its reach,
+/// which is what the escalation to `drive:read` says.
+pub fn read_gate() -> mcpg.caps.Gate {
+    mcpg.caps.Gate { accept: ["drive:read", "drive:appfiles"], remedy: "drive:appfiles", escalation: .Some("drive:read") }
+}
+
+/// The gate each Drive tool asks for. `drives.list` does not accept `drive.file`, so listing
+/// Shared Drives needs `drive:read` itself. `None` when `name` is not a Drive tool.
+pub fn gate_for(name: str) -> Option<mcpg.caps.Gate> {
+    match name {
+        "drive_list_shared_drives" => .Some(mcpg.caps.gate("drive:read")),
+        "drive_search_files" | "drive_list_files" | "drive_get_file" | "drive_get_file_content" | "drive_get_full_file_content" | "drive_get_comments" | "drive_get_comment_replies" | "drive_download_file" => .Some(read_gate()),
+        "drive_upload_file" | "drive_create_folder" | "drive_move_file" | "drive_copy_file" | "drive_rename_file" | "drive_trash_file" | "drive_share_file" | "drive_update_permissions" => .Some(mcpg.caps.gate("drive:appfiles")),
+        _ => .None,
+    }
+}
+
+/// Whether a failure in this tool is read as a Drive read failure, which can be ambiguous
+/// for an account that holds only `drive:appfiles`.
+priv fn is_read_tool(name: str) -> bool {
+    match name {
+        "drive_search_files" | "drive_list_files" | "drive_get_file" | "drive_get_file_content" | "drive_get_full_file_content" | "drive_get_comments" | "drive_get_comment_replies" | "drive_download_file" => true,
+        _ => false,
+    }
+}
+
+/// Whether the tool answers with a list, which gets the `warning` key first.
+priv fn is_list_tool(name: str) -> bool {
+    match name {
+        "drive_search_files" | "drive_list_files" | "drive_get_comments" | "drive_get_comment_replies" => true,
+        _ => false,
+    }
+}
+
+priv fn coverage_explanation() -> str {
+    let info = mcpg.caps.info("drive:appfiles")
+    "${info.reach} ${info.cannot_do}"
+}
+
+/// The warning that leads a list reply from an account that holds only `drive:appfiles`.
+/// It is written for an agent: the view is partial, so an empty or short list is not "no
+/// such file".
+pub fn coverage_warning() -> str {
+    "Partial results, not a complete answer: ${coverage_explanation()} This holds for every result below, whether the list is empty, short, or long - a file missing from it may still exist outside this reach. Do not report an empty or short result as \"no such file\" or \"that's everything\"; tell the user this view is partial, or retry with an account that also holds drive:read."
+}
+
+/// Marks a reply as partial when the account's only Drive read access is `drive:appfiles`.
+/// It runs on every such reply, not only empty ones. Accounts with `drive:read` see the
+/// whole Drive and get `data` back unchanged.
+pub fn with_coverage(scopes: Vec<str>, data: std.json.Value, list: bool) -> std.json.Value {
+    if !mcpg.caps.has(scopes, "drive:appfiles") || mcpg.caps.has(scopes, "drive:read") { return data.clone() }
+    let o = std.json.object()
+    if list { o.push("warning", mcpg.j.s(coverage_warning())) }
+    for key in mcpg.j.keys(data) {
+        if key == "coverage" || (list && key == "warning") { continue }
+        o.push(key, mcpg.j.get(data, key) ?? mcpg.j.null())
+    }
+    o.push("coverage", mcpg.j.obj([("scope", mcpg.j.s("app-created-only")), ("explanation", mcpg.j.s(coverage_explanation()))]))
+    o.finish()
+}
+
+/// What the tool needs settled before any Google call.
+priv struct Prepared {
+    refusal: Option<mcpg.Reply> = .None
+    upload: Vec<u8> = []
+}
+
+priv fn refuse(e: mcpg.ToolError) -> Prepared { Prepared { refusal: .Some(e.reply()) } }
+
+/// The confirmation gates, and for an upload the choice between inline content and a file.
+priv fn prepare(name: str, args: std.json.Value) -> Prepared needs { std.sys.Env, std.sys.Fs } {
+    if name == "drive_share_file" && mcpg.j.get_bool(args, "confirm") != .Some(true) {
+        return refuse(mcpg.errors.confirmation_required("share this file", .Some("Sharing exposes the file to others. Set confirm: true to proceed.")))
+    }
+    if name == "drive_update_permissions" && mcpg.j.get_bool(args, "confirm") != .Some(true) {
+        return refuse(mcpg.errors.confirmation_required("update file permissions", .Some("Permission changes affect who can access this file. Set confirm: true to proceed.")))
+    }
+    if name != "drive_upload_file" { return Prepared {} }
+
+    let content = mcpg.j.text(args, "content")
+    let file_path = mcpg.j.text(args, "filePath")
+    if content != "" && file_path != "" { return refuse(mcpg.errors.validation("Provide either \"content\" or \"filePath\", not both", .None)) }
+    if content == "" && file_path == "" { return refuse(mcpg.errors.validation("Must provide either \"content\" or \"filePath\"", .None)) }
+    if file_path != "" {
+        return match mcpg.files.read(file_path, mcpg.files.DRIVE_MAX_UPLOAD_BYTES) {
+            .Ok(bytes) => Prepared { upload: bytes },
+            .Err(reason) => refuse(mcpg.errors.validation(reason, .None)),
+        }
+    }
+    if mcpg.j.flag(args, "isBase64") { Prepared { upload: mcpg.files.base64_decode_lenient(content) } } else { Prepared { upload: std.bytes.of_str(content) } }
+}
+
+/// Makes the Google calls for one tool and returns the data to print.
+priv fn perform(name: str, token: str, args: std.json.Value, upload: Vec<u8>) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, http.Client } fails { mcpg.Failure, mcpg.ToolError } {
+    let file_id = mcpg.j.text(args, "fileId")
+    match name {
+        "drive_list_shared_drives" => list_shared_drives(token, mcpg.j.get_f64(args, "pageSize"), mcpg.j.get_str(args, "pageToken"))?,
+        "drive_search_files" => search_files(token, normalize_query(mcpg.j.text(args, "query")), SearchOptions {
+            max_results: mcpg.j.get_f64(args, "maxResults"),
+            page_token: mcpg.j.get_str(args, "pageToken"),
+            drive_id: mcpg.j.get_str(args, "driveId"),
+        })?,
+        "drive_list_files" => list_files(token, mcpg.j.get_str(args, "folderId"), SearchOptions {
+            max_results: mcpg.j.get_f64(args, "maxResults"),
+            page_token: mcpg.j.get_str(args, "pageToken"),
+        })?,
+        "drive_get_file" => get_file(token, file_id)?,
+        "drive_get_file_content" => get_file_content(token, file_id, .Some(mcpg.j.get_f64(args, "maxChars") ?? DEFAULT_PREVIEW_MAX_CHARS))?,
+        "drive_get_full_file_content" => get_file_content(token, file_id, .None)?,
+        "drive_get_comments" => get_comments(token, file_id, mcpg.j.get_f64(args, "pageSize"), mcpg.j.get_str(args, "pageToken"), mcpg.j.get_bool(args, "includeResolved"))?,
+        "drive_get_comment_replies" => get_comment_replies(token, file_id, mcpg.j.text(args, "commentId"), mcpg.j.get_f64(args, "pageSize"), mcpg.j.get_str(args, "pageToken"))?,
+        "drive_download_file" => download_file(token, file_id, mcpg.j.text(args, "outputDir"), mcpg.j.get_str(args, "fileName"), mcpg.j.get_str(args, "exportMimeType"))?,
+        "drive_upload_file" => upload_file(token, Upload {
+            name: mcpg.j.text(args, "name"),
+            bytes: upload.clone(),
+            mime_type: mcpg.j.text(args, "mimeType"),
+            parent_folder_id: mcpg.j.get_str(args, "parentFolderId"),
+        })?,
+        "drive_create_folder" => create_folder(token, mcpg.j.text(args, "name"), mcpg.j.get_str(args, "parentFolderId"))?,
+        "drive_move_file" => move_file(token, file_id, mcpg.j.text(args, "newParentId"))?,
+        "drive_copy_file" => copy_file(token, file_id, mcpg.j.get_str(args, "name"))?,
+        "drive_rename_file" => rename_file(token, file_id, mcpg.j.text(args, "name"))?,
+        "drive_trash_file" => trash_file(token, file_id)?,
+        "drive_share_file" => share_file(token, file_id, Permission {
+            kind: mcpg.j.text(args, "type"),
+            role: mcpg.j.text(args, "role"),
+            email_address: mcpg.j.get_str(args, "emailAddress"),
+            domain: mcpg.j.get_str(args, "domain"),
+        }, mcpg.j.get_bool(args, "sendNotification"))?,
+        "drive_update_permissions" => update_permission(token, file_id, mcpg.j.text(args, "permissionId"), mcpg.j.text(args, "role"))?,
+        _ => fail mcpg.errors.internal("Unknown Drive tool: $name"),
+    }
+}
+
+/// Every configured account except `account_id`. An unreadable config counts as none.
+priv fn other_accounts(account_id: str) -> Vec<mcpg.Account> needs { std.sys.Env, std.sys.Fs } {
+    let all = try { mcpg.accounts.list()? } catch { mcpg.Failure { .. } => return [] }
+    mcpg.accounts.others_in(all, account_id)
+}
+
+/// The reply for a failed call. A read tool's failure goes through the Drive reading, which
+/// knows a not-found is inconclusive for an account that holds only `drive:appfiles`.
+priv fn failure_reply(name: str, message: str, account_ref: str, account: mcpg.Account) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs } {
+    if !is_read_tool(name) { return mcpg.errors.from_message(message).reply() }
+    mcpg.errors.from_drive_message(message, mcpg.errors.DriveReadContext {
+        account_ref: account_ref.clone(),
+        account_scopes: account.scopes.clone(),
+        other_accounts: other_accounts(account.id),
+    }).reply()
+}
+
+priv fn run(name: str, gate: mcpg.caps.Gate, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } {
+    let account_ref = mcpg.j.text(args, "accountId")
+    let account = try { mcpg.accounts.require(account_ref, gate)? } catch {
+        mcpg.ToolError { code, message, details } => return mcpg.ToolError { code, message, details }.reply(),
+        mcpg.Failure { message, .. } => return mcpg.Reply { text: message, is_error: true },
+    }
+    let prepared = prepare(name, args)
+    if prepared.refusal is .Some(reply) { return reply }
+
+    try {
+        let token = mcpg.auth.access_token(account_ref)?
+        let data = perform(name, token, args, prepared.upload)?
+        if is_read_tool(name) { mcpg.ok(with_coverage(account.scopes, data, is_list_tool(name))) } else { mcpg.ok(data) }
+    } catch {
+        mcpg.ToolError { code, message, details } => mcpg.ToolError { code, message, details }.reply(),
+        mcpg.Failure { message, .. } => failure_reply(name, message, account_ref, account),
+    }
+}
+
+/// Runs one Drive tool. `None` when `name` is not a Drive tool.
+pub fn call(name: str, args: std.json.Value) -> Option<mcpg.Reply> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } {
+    let .Some(gate) = gate_for(name) else { return .None }
+    .Some(run(name, gate, args))
+}

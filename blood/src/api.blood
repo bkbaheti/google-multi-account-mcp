@@ -1,0 +1,115 @@
+/// Calls to Google's REST APIs: one authorized request, and Google's error body turned into
+/// a `Failure` whose message is the one Google sent.
+namespace mcpg.api
+
+/// One request. `query` pairs are percent-encoded and appended to `url`.
+pub struct Request {
+    pub method: http.Method = http.Method.Get
+    pub url: str
+    pub query: Vec<(str, str)> = []
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub content_type: str = ""
+    pub token: str = ""
+}
+
+pub struct Response {
+    pub status: u64
+    pub body: Vec<u8>
+    pub content_type: str = ""
+}
+
+/// `url` with `query` appended.
+pub fn with_query(url: str, query: Vec<(str, str)>) -> str {
+    let out = url.clone()
+    let first = !url.contains("?")
+    for pair in query {
+        out.push(if first { "?" } else { "&" })
+        first = false
+        std.url.encode_component(mut out, pair.0)
+        out.push("=")
+        std.url.encode_component(mut out, pair.1)
+    }
+    out
+}
+
+/// A path segment, percent-encoded.
+pub fn segment(value: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, value)
+    out
+}
+
+/// The message Google put in an error body. API errors carry `error.message`. OAuth errors
+/// carry a short code in `error`, such as `invalid_grant`, and that code is the message.
+/// Empty when the body has neither.
+pub fn error_message(body: [u8]) -> str {
+    let root = try { std.json.Value.parse_bytes(body)? } catch { std.json.Bad { .. } => return "" }
+    let .Some(error) = mcpg.j.get(root, "error") else { return "" }
+    if error.as_str() is .Some(code) { return code }
+    mcpg.j.get_str(error, "message") ?? ""
+}
+
+priv fn transport_failure(e: http.ClientError) -> mcpg.Failure {
+    mcpg.Failure { message: e.describe(), status: (e.status() ?? 0).to_u64() }
+}
+
+/// Sends `req` and returns the response whatever its status.
+pub fn send_raw(req: Request) -> Response needs { http.Client } fails { mcpg.Failure } {
+    let request = http.ClientRequest.new(req.method, with_query(req.url, req.query))
+    try {
+        if req.token != "" { request = request.with_bearer(req.token)? }
+        if req.content_type != "" { request = request.with_header("Content-Type", req.content_type)? }
+        for h in req.headers { request = request.with_header(h.0, h.1)? }
+    } catch { _ => fail mcpg.Failure { message: "Invalid request header" } }
+    if req.body.len() > 0 { request = request.with_bytes_body(req.body.clone()) }
+    request = request.with_max_response_bytes(256 * 1024 * 1024)
+    // No limit on the whole exchange, so a large transfer on a slow line can finish. The
+    // connect, first-byte and idle limits still apply.
+    let limits = http.ClientTimeout.default()
+    limits.total_ms = 0
+    request = request.with_timeout(limits)
+    let response = try { http.Client.execute(request)? } catch { e => fail transport_failure(e) }
+    Response { status: response.status.to_u64(), body: response.body.clone(), content_type: response.header("content-type") ?? "" }
+}
+
+/// Sends `req`. A status outside 200 to 299 fails with Google's message and the status.
+pub fn send(req: Request) -> Response needs { http.Client } fails { mcpg.Failure } {
+    let response = send_raw(req)?
+    if response.status < 200 || response.status > 299 {
+        let message = error_message(response.body)
+        fail mcpg.Failure { message: if message != "" { message } else { "Request failed with status code ${response.status}" }, status: response.status }
+    }
+    response
+}
+
+/// Sends `req` and reads the JSON reply. An empty body reads as `null`.
+pub fn json(req: Request) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let response = send(req)?
+    if response.body.len() == 0 { return mcpg.j.null() }
+    try { std.json.Value.parse_bytes(response.body)? } catch {
+        std.json.Bad { .. } => fail mcpg.Failure { message: "Google returned a reply that is not JSON", status: response.status },
+    }
+}
+
+/// A GET that reads JSON.
+pub fn get(token: str, url: str, query: Vec<(str, str)>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    json(Request { url: url.clone(), query: query.clone(), token: token.clone() })?
+}
+
+/// A request with a JSON body that reads JSON.
+pub fn with_json(method: http.Method, token: str, url: str, query: Vec<(str, str)>, body: std.json.Value) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    json(Request { method, url: url.clone(), query: query.clone(), body: std.bytes.of_str(mcpg.j.compact(body)), content_type: "application/json", token: token.clone() })?
+}
+
+/// A request with a form body (`application/x-www-form-urlencoded`) that reads JSON.
+pub fn form(url: str, fields: Vec<(str, str)>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let body = ""
+    for pair in fields {
+        if body != "" { body.push("&") }
+        std.url.encode_form(mut body, pair.0)
+        body.push("=")
+        std.url.encode_form(mut body, pair.1)
+    }
+    json(Request { method: http.Method.Post, url: url.clone(), body: std.bytes.of_str(body), content_type: "application/x-www-form-urlencoded" })?
+}

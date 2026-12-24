@@ -1,0 +1,492 @@
+/// Google Drive REST calls and the shapes the tools return.
+namespace mcpg.drive
+
+priv const FILES_URL: str = "https://www.googleapis.com/drive/v3/files"
+priv const UPLOAD_URL: str = "https://www.googleapis.com/upload/drive/v3/files"
+priv const DRIVES_URL: str = "https://www.googleapis.com/drive/v3/drives"
+
+priv const FILE_FIELDS: str = "id, name, mimeType, size, createdTime, modifiedTime, parents, webViewLink, owners, shared, trashed, driveId"
+priv const REPLY_FIELDS: str = "id,author(displayName,emailAddress),content,htmlContent,createdTime,modifiedTime"
+priv const PERMISSION_FIELDS: str = "id, type, role, emailAddress, domain, displayName"
+
+/// Drive returns almost nothing for a comment without an explicit fields mask.
+priv fn comment_fields() -> str {
+    "id,author(displayName,emailAddress),content,htmlContent,quotedFileContent(value),anchor,createdTime,modifiedTime,resolved,replies($REPLY_FIELDS)"
+}
+
+priv const APPS_MIME_PREFIX: str = "application/vnd.google-apps."
+priv const FOLDER_MIME: str = "application/vnd.google-apps.folder"
+
+/// The format a Google Workspace file is exported to by default. `None` for other files.
+pub fn default_export_mime(mime_type: str) -> Option<str> {
+    match mime_type {
+        "application/vnd.google-apps.document" => .Some("text/plain"),
+        "application/vnd.google-apps.spreadsheet" => .Some("text/csv"),
+        "application/vnd.google-apps.presentation" => .Some("text/plain"),
+        "application/vnd.google-apps.drawing" => .Some("image/png"),
+        _ => .None,
+    }
+}
+
+/// The file extension for an export format: a known table first, then the MIME subtype when
+/// it already looks like an extension (`image/svg+xml` gives `svg`), else `bin`.
+pub fn export_extension(mime_type: str) -> str {
+    match mime_type {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => return "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => return "xlsx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => return "pptx",
+        "application/vnd.oasis.opendocument.text" => return "odt",
+        "application/vnd.oasis.opendocument.spreadsheet" => return "ods",
+        "application/vnd.oasis.opendocument.presentation" => return "odp",
+        "application/epub+zip" => return "epub",
+        "application/rtf" => return "rtf",
+        "text/plain" => return "txt",
+        "text/tab-separated-values" => return "tsv",
+        "text/markdown" => return "md",
+        "image/jpeg" => return "jpg",
+        _ => (),
+    }
+    let parts = mime_type.split("/")
+    if parts.len() < 2 { return "bin" }
+    let subtype = parts[1].split("+")[0].clone()
+    if subtype.len() < 1 || subtype.len() > 5 { return "bin" }
+    for n in 0..subtype.len() {
+        let c = subtype.byte(n)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return "bin" }
+    }
+    subtype
+}
+
+/// Content types that can be handed back as text instead of base64.
+pub fn is_text_mime(mime_type: str) -> bool {
+    mime_type.starts_with("text/") || mime_type == "application/json" || mime_type == "application/xml"
+}
+
+/// The page size for comments and replies: 20 by default, else floored into 1 to 100.
+pub fn clamp_page_size(page_size: Option<f64>) -> u64 {
+    let .Some(n) = page_size else { return 20 }
+    let floored = std.f64.floor(n)
+    if floored < 1.0 { 1 } else if floored > 100.0 { 100 } else { floored.to_u64() }
+}
+
+/// A Drive file as the tools return it.
+pub fn convert_file(f: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", mcpg.j.s(mcpg.j.text(f, "id")))
+    o.push("name", mcpg.j.s(mcpg.j.text(f, "name")))
+    o.push("mimeType", mcpg.j.s(mcpg.j.text(f, "mimeType")))
+    mcpg.j.copy_filled_as(mut o, "size", f, "size")
+    mcpg.j.copy_filled_as(mut o, "createdTime", f, "createdTime")
+    mcpg.j.copy_filled_as(mut o, "modifiedTime", f, "modifiedTime")
+    if mcpg.j.present(f, "parents") is .Some(parents) { o.push("parents", parents) }
+    mcpg.j.copy_filled_as(mut o, "webViewLink", f, "webViewLink")
+    if mcpg.j.present(f, "owners") is .Some(owners) {
+        let list: Vec<std.json.Value> = []
+        for owner in mcpg.j.items(owners) {
+            let item = std.json.object()
+            item.push("emailAddress", mcpg.j.s(mcpg.j.text(owner, "emailAddress")))
+            mcpg.j.copy_filled_as(mut item, "displayName", owner, "displayName")
+            list.push(item.finish())
+        }
+        o.push("owners", mcpg.j.arr(list))
+    }
+    if mcpg.j.present(f, "shared") is .Some(shared) { o.push("shared", shared) }
+    if mcpg.j.present(f, "trashed") is .Some(trashed) { o.push("trashed", trashed) }
+    mcpg.j.copy_filled_as(mut o, "driveId", f, "driveId")
+    o.finish()
+}
+
+priv fn convert_author(parent: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if mcpg.j.present(parent, "author") is .Some(author) {
+        mcpg.j.copy_filled_as(mut o, "displayName", author, "displayName")
+        mcpg.j.copy_filled_as(mut o, "emailAddress", author, "emailAddress")
+    }
+    o.finish()
+}
+
+priv fn convert_reply(r: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", mcpg.j.s(mcpg.j.text(r, "id")))
+    o.push("author", convert_author(r))
+    o.push("content", mcpg.j.s(mcpg.j.text(r, "content")))
+    mcpg.j.copy_filled_as(mut o, "htmlContent", r, "htmlContent")
+    mcpg.j.copy_filled_as(mut o, "createdTime", r, "createdTime")
+    mcpg.j.copy_filled_as(mut o, "modifiedTime", r, "modifiedTime")
+    o.finish()
+}
+
+priv fn convert_replies(parent: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if mcpg.j.present(parent, "replies") is .Some(replies) {
+        for r in mcpg.j.items(replies) { out.push(convert_reply(r)) }
+    }
+    out
+}
+
+priv fn convert_comment(c: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", mcpg.j.s(mcpg.j.text(c, "id")))
+    o.push("author", convert_author(c))
+    o.push("content", mcpg.j.s(mcpg.j.text(c, "content")))
+    o.push("resolved", mcpg.j.b(mcpg.j.flag(c, "resolved")))
+    o.push("replies", mcpg.j.arr(convert_replies(c)))
+    mcpg.j.copy_filled_as(mut o, "htmlContent", c, "htmlContent")
+    if mcpg.j.present(c, "quotedFileContent") is .Some(quoted) { mcpg.j.copy_filled_as(mut o, "quotedText", quoted, "value") }
+    mcpg.j.copy_filled_as(mut o, "anchor", c, "anchor")
+    mcpg.j.copy_filled_as(mut o, "createdTime", c, "createdTime")
+    mcpg.j.copy_filled_as(mut o, "modifiedTime", c, "modifiedTime")
+    o.finish()
+}
+
+priv fn convert_permission(p: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", mcpg.j.present(p, "type") ?? mcpg.j.s("anyone"))
+    o.push("role", mcpg.j.present(p, "role") ?? mcpg.j.s("reader"))
+    mcpg.j.copy_filled_as(mut o, "id", p, "id")
+    mcpg.j.copy_filled_as(mut o, "emailAddress", p, "emailAddress")
+    mcpg.j.copy_filled_as(mut o, "domain", p, "domain")
+    mcpg.j.copy_filled_as(mut o, "displayName", p, "displayName")
+    o.finish()
+}
+
+priv fn file_url(file_id: str) -> str { "$FILES_URL/${mcpg.api.segment(file_id)}" }
+
+/// Adds `nextPageToken` to `o` when the reply carries one.
+priv fn push_next_page(mut o: std.json.ObjectBuilder, reply: std.json.Value) {
+    mcpg.j.copy_filled_as(mut o, "nextPageToken", reply, "nextPageToken")
+}
+
+/// Options for a file search.
+pub struct SearchOptions {
+    pub max_results: Option<f64> = .None
+    pub page_token: Option<str> = .None
+    pub order_by: Option<str> = .None
+    pub drive_id: Option<str> = .None
+}
+
+/// Searches My Drive and every Shared Drive, or one Shared Drive when `drive_id` is set.
+pub fn search_files(token: str, query: str, options: SearchOptions) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let drive_id = options.drive_id.clone() ?? ""
+    let params: Vec<(str, str)> = [
+        ("q", query.clone()),
+        ("fields", "nextPageToken, files($FILE_FIELDS)"),
+        ("pageSize", mcpg.text.number(options.max_results ?? 20.0)),
+        ("supportsAllDrives", "true"),
+        ("includeItemsFromAllDrives", "true"),
+        ("corpora", if drive_id != "" { "drive" } else { "allDrives" }),
+    ]
+    if drive_id != "" { params.push(("driveId", drive_id)) }
+    let page_token = options.page_token.clone() ?? ""
+    if page_token != "" { params.push(("pageToken", page_token)) }
+    let order_by = options.order_by.clone() ?? ""
+    if order_by != "" { params.push(("orderBy", order_by)) }
+    let reply = mcpg.api.get(token, FILES_URL, params)?
+
+    let files: Vec<std.json.Value> = []
+    if mcpg.j.present(reply, "files") is .Some(list) {
+        for f in mcpg.j.items(list) { files.push(convert_file(f)) }
+    }
+    let o = std.json.object()
+    o.push("files", mcpg.j.arr(files))
+    push_next_page(mut o, reply)
+    o.finish()
+}
+
+/// Lists a folder, or the My Drive root when `folder_id` is absent or empty.
+pub fn list_files(token: str, folder_id: Option<str>, options: SearchOptions) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let folder = folder_id.clone() ?? ""
+    let parent = if folder != "" { "'$folder' in parents" } else { "'root' in parents" }
+    search_files(token, "$parent and trashed = false", options)?
+}
+
+pub fn list_shared_drives(token: str, page_size: Option<f64>, page_token: Option<str>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let params: Vec<(str, str)> = [
+        ("pageSize", mcpg.text.number(page_size ?? 50.0)),
+        ("fields", "nextPageToken, drives(id, name, createdTime)"),
+    ]
+    let next = page_token.clone() ?? ""
+    if next != "" { params.push(("pageToken", next)) }
+    let reply = mcpg.api.get(token, DRIVES_URL, params)?
+
+    let drives: Vec<std.json.Value> = []
+    if mcpg.j.present(reply, "drives") is .Some(list) {
+        for d in mcpg.j.items(list) {
+            let item = std.json.object()
+            item.push("id", mcpg.j.s(mcpg.j.text(d, "id")))
+            item.push("name", mcpg.j.s(mcpg.j.text(d, "name")))
+            mcpg.j.copy_filled_as(mut item, "createdTime", d, "createdTime")
+            drives.push(item.finish())
+        }
+    }
+    let o = std.json.object()
+    o.push("drives", mcpg.j.arr(drives))
+    push_next_page(mut o, reply)
+    o.finish()
+}
+
+pub fn get_file(token: str, file_id: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    convert_file(mcpg.api.get(token, file_url(file_id), [("fields", FILE_FIELDS), ("supportsAllDrives", "true")])?)
+}
+
+priv fn export_bytes(token: str, file_id: str, mime_type: str) -> Vec<u8> needs { http.Client } fails { mcpg.Failure } {
+    mcpg.api.send(mcpg.api.Request { url: "${file_url(file_id)}/export", query: [("mimeType", mime_type.clone())], token: token.clone() })?.body
+}
+
+priv fn media_bytes(token: str, file_id: str) -> Vec<u8> needs { http.Client } fails { mcpg.Failure } {
+    mcpg.api.send(mcpg.api.Request { url: file_url(file_id), query: [("alt", "media"), ("supportsAllDrives", "true")], token: token.clone() })?.body
+}
+
+/// A file's content. Text comes back as UTF-8, cut to `max_chars` when that is set. Binary
+/// comes back whole as base64, and only when no limit was asked for: a bounded preview of
+/// binary content is refused before anything is downloaded.
+pub fn get_file_content(token: str, file_id: str, max_chars: Option<f64>) -> std.json.Value needs { http.Client } fails { mcpg.Failure, mcpg.ToolError } {
+    let file = get_file(token, file_id)?
+    let file_mime = mcpg.j.text(file, "mimeType")
+    let file_name = mcpg.j.text(file, "name")
+    let export_mime = default_export_mime(file_mime)
+    let content_mime = export_mime.clone() ?? file_mime.clone()
+
+    if max_chars is .Some(_) && !is_text_mime(content_mime) {
+        fail mcpg.errors.validation("\"$file_name\" is $content_mime, a binary format that cannot be previewed as bounded text. Use drive_download_file to save it to disk, or drive_get_full_file_content to fetch the complete base64 payload.", .None)
+    }
+
+    let bytes = match export_mime {
+        .Some(mime) => export_bytes(token, file_id, mime)?,
+        .None => media_bytes(token, file_id)?,
+    }
+
+    if is_text_mime(content_mime) {
+        let full = std.text.from_utf8_lossy(bytes)
+        let total = mcpg.text.utf16_len(full)
+        let truncated = false
+        let content = full.clone()
+        if max_chars is .Some(limit) {
+            truncated = total.to_f64() > limit
+            if truncated {
+                let whole = if limit < 0.0 { std.f64.floor(0.0 - limit) } else { std.f64.floor(limit) }
+                let keep = if limit < 0.0 { if whole.to_u64() >= total { 0 } else { total - whole.to_u64() } } else { whole.to_u64() }
+                content = mcpg.text.utf16_prefix(full, keep)
+            }
+        }
+        return mcpg.j.obj([
+            ("content", mcpg.j.s(content)),
+            ("mimeType", mcpg.j.s(content_mime)),
+            ("fileName", mcpg.j.s(file_name)),
+            ("totalSize", mcpg.j.u(total)),
+            ("truncated", mcpg.j.b(truncated)),
+            ("encoding", mcpg.j.s("utf-8")),
+        ])
+    }
+
+    mcpg.j.obj([
+        ("content", mcpg.j.s(mcpg.files.base64(bytes))),
+        ("mimeType", mcpg.j.s(content_mime)),
+        ("fileName", mcpg.j.s(file_name)),
+        ("totalSize", mcpg.j.u(bytes.len())),
+        ("truncated", mcpg.j.b(false)),
+        ("encoding", mcpg.j.s("base64")),
+    ])
+}
+
+/// The last path segment of `name`, with any backslash replaced by `_`.
+pub fn safe_file_name(name: str) -> str {
+    let end = name.len()
+    while end > 1 && name.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && name.byte(start - 1) != '/' { start -= 1 }
+    let base = if end == 1 && name.byte(0) == '/' { "/" } else { name[start..end].clone() }
+    mcpg.files.safe_name(base)
+}
+
+/// Saves a Drive file under `output_dir`. Google Workspace files are exported, to
+/// `export_mime_type` when given, else to their default plain format.
+pub fn download_file(token: str, file_id: str, output_dir: str, file_name: Option<str>, export_mime_type: Option<str>) -> std.json.Value needs { std.sys.Env, std.sys.Fs, http.Client } fails { mcpg.Failure, mcpg.ToolError } {
+    if output_dir.contains("..") { fail mcpg.Failure { message: "Output directory must not contain \"..\" path segments" } }
+    let resolved_dir = mcpg.files.absolute(output_dir)
+    if !mcpg.files.make_dirs(resolved_dir) { fail mcpg.Failure { message: "Could not create directory $resolved_dir" } }
+
+    let file = get_file(token, file_id)?
+    let file_mime = mcpg.j.text(file, "mimeType")
+    let name = mcpg.j.text(file, "name")
+
+    // Empty or blank counts as absent, so a Workspace file still gets its default export.
+    let wanted = (export_mime_type ?? "").trim()
+    if wanted != "" {
+        if file_mime == FOLDER_MIME {
+            fail mcpg.errors.validation("Cannot export \"$name\": it is a folder. exportMimeType only applies to Google Workspace files (Docs, Sheets, Slides, Drawings).", .Some("exportMimeType"))
+        }
+        if !file_mime.starts_with(APPS_MIME_PREFIX) {
+            fail mcpg.errors.validation("exportMimeType is only supported for Google Workspace files; \"$name\" is $file_mime. Omit exportMimeType to download it as-is.", .Some("exportMimeType"))
+        }
+    }
+    let export_mime = if wanted != "" { wanted } else { default_export_mime(file_mime) ?? "" }
+
+    let bytes: Vec<u8> = []
+    let mime_type = file_mime.clone()
+    let output_name = file_name.clone() ?? name.clone()
+    if export_mime != "" {
+        bytes = export_bytes(token, file_id, export_mime)?
+        mime_type = export_mime.clone()
+        output_name = file_name.clone() ?? "$name.${export_extension(export_mime)}"
+    } else {
+        bytes = media_bytes(token, file_id)?
+    }
+
+    let safe_name = safe_file_name(output_name)
+    let file_path = mcpg.files.join(resolved_dir, safe_name)
+    let size = bytes.len()
+    if !mcpg.files.write(file_path, bytes) { fail mcpg.Failure { message: "Could not write file $file_path" } }
+
+    mcpg.j.obj([
+        ("filePath", mcpg.j.s(file_path)),
+        ("fileName", mcpg.j.s(safe_name)),
+        ("mimeType", mcpg.j.s(mime_type)),
+        ("sizeBytes", mcpg.j.u(size)),
+    ])
+}
+
+/// The comments on a file, with the quoted document text and inline replies. Resolved
+/// comments are dropped here when `include_resolved` is `false`: Drive cannot filter them.
+pub fn get_comments(token: str, file_id: str, page_size: Option<f64>, page_token: Option<str>, include_resolved: Option<bool>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let params: Vec<(str, str)> = [
+        ("fields", "nextPageToken, comments(${comment_fields()})"),
+        ("includeDeleted", "false"),
+        ("pageSize", "${clamp_page_size(page_size)}"),
+    ]
+    let next = page_token.clone() ?? ""
+    if next != "" { params.push(("pageToken", next)) }
+    let reply = mcpg.api.get(token, "${file_url(file_id)}/comments", params)?
+
+    let comments: Vec<std.json.Value> = []
+    if mcpg.j.present(reply, "comments") is .Some(list) {
+        for c in mcpg.j.items(list) {
+            let converted = convert_comment(c)
+            if include_resolved == .Some(false) && mcpg.j.flag(converted, "resolved") { continue }
+            comments.push(converted)
+        }
+    }
+    let o = std.json.object()
+    o.push("comments", mcpg.j.arr(comments))
+    push_next_page(mut o, reply)
+    o.finish()
+}
+
+/// The replies to one comment.
+pub fn get_comment_replies(token: str, file_id: str, comment_id: str, page_size: Option<f64>, page_token: Option<str>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let params: Vec<(str, str)> = [
+        ("fields", "nextPageToken, replies($REPLY_FIELDS)"),
+        ("includeDeleted", "false"),
+        ("pageSize", "${clamp_page_size(page_size)}"),
+    ]
+    let next = page_token.clone() ?? ""
+    if next != "" { params.push(("pageToken", next)) }
+    let reply = mcpg.api.get(token, "${file_url(file_id)}/comments/${mcpg.api.segment(comment_id)}/replies", params)?
+
+    let o = std.json.object()
+    o.push("replies", mcpg.j.arr(convert_replies(reply)))
+    push_next_page(mut o, reply)
+    o.finish()
+}
+
+priv fn write_params() -> Vec<(str, str)> { [("fields", FILE_FIELDS), ("supportsAllDrives", "true")] }
+
+/// What to upload.
+pub struct Upload {
+    pub name: str
+    pub bytes: Vec<u8>
+    pub mime_type: str
+    pub parent_folder_id: Option<str> = .None
+}
+
+/// Uploads a file in one multipart request: the metadata as JSON, then the bytes.
+pub fn upload_file(token: str, input: Upload) -> std.json.Value needs { std.sys.Random, http.Client } fails { mcpg.Failure } {
+    let metadata = std.json.object()
+    metadata.push("name", mcpg.j.s(input.name))
+    metadata.push("mimeType", mcpg.j.s(input.mime_type))
+    let parent = input.parent_folder_id.clone() ?? ""
+    if parent != "" { metadata.push("parents", mcpg.j.strs([parent])) }
+
+    let seed = try { std.sys.Random.bytes(16)? } catch { _ => fail mcpg.Failure { message: "Could not read random bytes for the upload boundary" } }
+    let boundary = std.enc.hex_str(seed)
+    let body = std.bytes.Bytes.new()
+    body.push_str("--$boundary\r\ncontent-type: application/json\r\n\r\n")
+    body.push_str(mcpg.j.compact(metadata.finish()))
+    body.push_str("\r\n--$boundary\r\ncontent-type: ${input.mime_type}\r\n\r\n")
+    body.push_bytes(input.bytes)
+    body.push_str("\r\n--$boundary--")
+
+    let reply = mcpg.api.json(mcpg.api.Request {
+        method: http.Method.Post,
+        url: UPLOAD_URL,
+        query: [("fields", FILE_FIELDS), ("supportsAllDrives", "true"), ("uploadType", "multipart")],
+        body: std.bytes.Bytes.into_vec(move body),
+        content_type: "multipart/related; boundary=$boundary",
+        token: token.clone(),
+    })?
+    convert_file(reply)
+}
+
+pub fn create_folder(token: str, name: str, parent_folder_id: Option<str>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let body = std.json.object()
+    body.push("name", mcpg.j.s(name))
+    body.push("mimeType", mcpg.j.s(FOLDER_MIME))
+    let parent = parent_folder_id.clone() ?? ""
+    if parent != "" { body.push("parents", mcpg.j.strs([parent])) }
+    convert_file(mcpg.api.with_json(http.Method.Post, token, FILES_URL, write_params(), body.finish())?)
+}
+
+/// Moves a file: its current parents are read first, then swapped for `new_parent_id`.
+pub fn move_file(token: str, file_id: str, new_parent_id: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let file = get_file(token, file_id)?
+    let previous = std.text.join(mcpg.j.texts(file, "parents"), ",")
+    let reply = mcpg.api.json(mcpg.api.Request {
+        method: http.Method.Patch,
+        url: file_url(file_id),
+        query: [("addParents", new_parent_id.clone()), ("removeParents", previous), ("fields", FILE_FIELDS), ("supportsAllDrives", "true")],
+        token: token.clone(),
+    })?
+    convert_file(reply)
+}
+
+pub fn copy_file(token: str, file_id: str, name: Option<str>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let body = std.json.object()
+    let wanted = name.clone() ?? ""
+    if wanted != "" { body.push("name", mcpg.j.s(wanted)) }
+    convert_file(mcpg.api.with_json(http.Method.Post, token, "${file_url(file_id)}/copy", write_params(), body.finish())?)
+}
+
+pub fn rename_file(token: str, file_id: str, name: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    convert_file(mcpg.api.with_json(http.Method.Patch, token, file_url(file_id), write_params(), mcpg.j.obj([("name", mcpg.j.s(name))]))?)
+}
+
+pub fn trash_file(token: str, file_id: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    convert_file(mcpg.api.with_json(http.Method.Patch, token, file_url(file_id), write_params(), mcpg.j.obj([("trashed", mcpg.j.b(true))]))?)
+}
+
+/// Who to share with and how.
+pub struct Permission {
+    pub kind: str
+    pub role: str
+    pub email_address: Option<str> = .None
+    pub domain: Option<str> = .None
+}
+
+/// Shares a file by creating a permission. No notification mail is sent unless asked.
+pub fn share_file(token: str, file_id: str, permission: Permission, send_notification: Option<bool>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let body = std.json.object()
+    body.push("type", mcpg.j.s(permission.kind))
+    body.push("role", mcpg.j.s(permission.role))
+    let email = permission.email_address.clone() ?? ""
+    if email != "" { body.push("emailAddress", mcpg.j.s(email)) }
+    let domain = permission.domain.clone() ?? ""
+    if domain != "" { body.push("domain", mcpg.j.s(domain)) }
+    let notify = if send_notification == .Some(true) { "true" } else { "false" }
+    let reply = mcpg.api.with_json(http.Method.Post, token, "${file_url(file_id)}/permissions", [("sendNotificationEmail", notify), ("fields", PERMISSION_FIELDS), ("supportsAllDrives", "true")], body.finish())?
+    convert_permission(reply)
+}
+
+pub fn update_permission(token: str, file_id: str, permission_id: str, role: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let reply = mcpg.api.with_json(http.Method.Patch, token, "${file_url(file_id)}/permissions/${mcpg.api.segment(permission_id)}", [("fields", PERMISSION_FIELDS), ("supportsAllDrives", "true")], mcpg.j.obj([("role", mcpg.j.s(role))]))?
+    convert_permission(reply)
+}

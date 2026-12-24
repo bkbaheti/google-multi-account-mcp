@@ -1,0 +1,429 @@
+/// The Calendar write tools against stubbed Google replies: request bodies, notification
+/// rules and confirmation gates.
+namespace mcpg.calendar
+
+priv const EVENTS: str = "/calendar/v3/calendars/primary/events"
+
+priv const REUSE_HINT: str = "Reusing an existing meeting code keeps the conference's access bound to the original event's guest list: people from that event may reach this meeting's recordings and chat, and guests of this event may have to request to join. Set confirm: true to proceed."
+
+/// The `requestId` a recorded request sent in its `createRequest`.
+priv fn request_id_of(request: http.ClientRequest) -> str fails { std.json.Bad } {
+    let body = std.json.Value.parse(mcpg.testkit.body_text(request))?
+    let conference = mcpg.j.get(body, "conferenceData") ?? mcpg.j.null()
+    mcpg.j.get_str(mcpg.j.get(conference, "createRequest") ?? mcpg.j.null(), "requestId") ?? ""
+}
+
+test "create event sends a timed event with its time zone and notifies nobody when there are no guests" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Post, EVENTS, 200, r#"{"id":"n4x7","summary":"Dentist","start":{"dateTime":"2026-04-02T16:00:00","timeZone":"Asia/Kolkata"},"end":{"dateTime":"2026-04-02T16:45:00","timeZone":"Asia/Kolkata"},"status":"confirmed","htmlLink":"https://www.google.com/calendar/event?eid=bjR4Nw"}"#)
+        let reply = run_tool("calendar_create_event", r#"{"accountId":"home","summary":"Dentist","start":"2026-04-02T16:00:00","end":"2026-04-02T16:45:00","timeZone":"Asia/Kolkata","description":"Annual check-up","location":"Sunrise Dental, Indiranagar","recurrence":["RRULE:FREQ=YEARLY"],"attendees":[]}"#)?
+        assert !reply.is_error
+        assert mcpg.testkit.compact(reply) == r#"{"id":"n4x7","summary":"Dentist","start":{"dateTime":"2026-04-02T16:00:00","timeZone":"Asia/Kolkata"},"end":{"dateTime":"2026-04-02T16:45:00","timeZone":"Asia/Kolkata"},"status":"confirmed","htmlLink":"https://www.google.com/calendar/event?eid=bjR4Nw"}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == ["POST $API/calendars/primary/events?sendUpdates=none"]
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"summary":"Dentist","start":{"dateTime":"2026-04-02T16:00:00","timeZone":"Asia/Kolkata"},"end":{"dateTime":"2026-04-02T16:45:00","timeZone":"Asia/Kolkata"},"description":"Annual check-up","location":"Sunrise Dental, Indiranagar","recurrence":["RRULE:FREQ=YEARLY"]}"#
+        assert sent[0].headers.get("authorization") == .Some("Bearer token-acct-home")
+    }
+}
+
+test "create event treats a value without T as an all-day date and leaves empty text out" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Post, "/calendar/v3/calendars/family%40group.calendar.google.com/events", 200, r#"{"id":"h2c9"}"#)
+        let reply = run_tool("calendar_create_event", r#"{"accountId":"work","summary":"Pongal","start":"2027-01-14","end":"2027-01-15","timeZone":"Asia/Kolkata","description":"","location":"","calendarId":"family@group.calendar.google.com"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"id":"h2c9"}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == ["POST $API/calendars/family%40group.calendar.google.com/events?sendUpdates=none"]
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"summary":"Pongal","start":{"date":"2027-01-14"},"end":{"date":"2027-01-15"}}"#
+    }
+}
+
+test "create event with guests needs a confirmation, then invites them" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Post, EVENTS, 200, r#"{"id":"g5t1","attendees":[{"email":"tomas.lindqvist@northwind.example","responseStatus":"needsAction"},{"email":"farida.haidari@northwind.example","responseStatus":"needsAction"}]}"#)
+        let args = r#"{"accountId":"work","summary":"Launch readiness","start":"2026-05-11T10:00:00+05:30","end":"2026-05-11T11:00:00+05:30","attendees":["tomas.lindqvist@northwind.example","farida.haidari@northwind.example"]"#
+        let gated = run_tool("calendar_create_event", "$args}")?
+        assert gated.is_error
+        assert gated.text == "{\n  \"code\": \"CONFIRMATION_REQUIRED\",\n  \"message\": \"Confirmation required. Set confirm: true to create event with 2 attendee(s).\",\n  \"details\": {\n    \"operation\": \"create event with 2 attendee(s)\",\n    \"hint\": \"This will send calendar invitations.\"\n  }\n}"
+        assert run_tool("calendar_create_event", "$args,\"confirm\":false}")?.is_error
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let reply = run_tool("calendar_create_event", "$args,\"confirm\":true}")?
+        assert !reply.is_error
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == ["POST $API/calendars/primary/events?sendUpdates=all"]
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"summary":"Launch readiness","start":{"dateTime":"2026-05-11T10:00:00+05:30"},"end":{"dateTime":"2026-05-11T11:00:00+05:30"},"attendees":[{"email":"tomas.lindqvist@northwind.example"},{"email":"farida.haidari@northwind.example"}]}"#
+    }
+}
+
+test "create event with addMeet needs no confirmation and asks Google for a new conference" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Post, EVENTS, 200, r#"{"id":"m8d3","hangoutLink":"https://meet.google.com/tyu-ghjk-bnm","conferenceData":{"conferenceId":"tyu-ghjk-bnm","createRequest":{"requestId":"x","status":{"statusCode":"success"}},"entryPoints":[{"entryPointType":"video","uri":"https://meet.google.com/tyu-ghjk-bnm"}]}}"#)
+        let reply = run_tool("calendar_create_event", r#"{"accountId":"work","summary":"Vendor call","start":"2026-05-12T15:00:00Z","end":"2026-05-12T15:30:00Z","addMeet":true}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"id":"m8d3","hangoutLink":"https://meet.google.com/tyu-ghjk-bnm","conferenceData":{"conferenceId":"tyu-ghjk-bnm","entryPoints":[{"entryPointType":"video","uri":"https://meet.google.com/tyu-ghjk-bnm"}],"status":"success"}}"#
+        let sent = http.ClientStubCtrl.requests()
+        // Version 1 is what makes Google read conference data in the body. No re-read: not pending.
+        assert mcpg.testkit.sent_lines() == ["POST $API/calendars/primary/events?sendUpdates=none&conferenceDataVersion=1"]
+        let id = request_id_of(sent[0])?
+        assert id.len() == 36
+        assert mcpg.testkit.body_text(sent[0]) == "{\"summary\":\"Vendor call\",\"start\":{\"dateTime\":\"2026-05-12T15:00:00Z\"},\"end\":{\"dateTime\":\"2026-05-12T15:30:00Z\"},\"conferenceData\":{\"createRequest\":{\"requestId\":\"$id\",\"conferenceSolutionKey\":{\"type\":\"hangoutsMeet\"}}}}"
+    }
+}
+
+test "a conference that comes back pending is read again once, on the calendar it was created on" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Post, "/calendar/v3/calendars/ops%40northwind.example/events", 200, r#"{"id":"p6w2","conferenceData":{"createRequest":{"requestId":"x","status":{"statusCode":"pending"}}}}"#)
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/ops%40northwind.example/events/p6w2", 200, r#"{"id":"p6w2","hangoutLink":"https://meet.google.com/vbn-asdf-qwe","conferenceData":{"conferenceId":"vbn-asdf-qwe","createRequest":{"requestId":"x","status":{"statusCode":"success"}}}}"#)
+        let reply = run_tool("calendar_create_event", r#"{"accountId":"work","summary":"Incident review","start":"2026-05-13T09:00:00Z","end":"2026-05-13T10:00:00Z","addMeet":true,"calendarId":"ops@northwind.example"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"id":"p6w2","hangoutLink":"https://meet.google.com/vbn-asdf-qwe","conferenceData":{"conferenceId":"vbn-asdf-qwe","status":"success"}}"#
+        assert mcpg.testkit.sent_lines() == [
+            "POST $API/calendars/ops%40northwind.example/events?sendUpdates=none&conferenceDataVersion=1",
+            "GET $API/calendars/ops%40northwind.example/events/p6w2",
+        ]
+    }
+}
+
+test "a failed re-read keeps the successful create and its pending status" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Post, EVENTS, 200, r#"{"id":"q1e5","summary":"Retro","conferenceData":{"createRequest":{"requestId":"x","status":{"statusCode":"pending"}}}}"#)
+        mcpg.testkit.stub(http.Method.Get, "$EVENTS/q1e5", 500, r#"{"error":{"code":500,"message":"Backend Error"}}"#)
+        let reply = run_tool("calendar_create_event", r#"{"accountId":"work","summary":"Retro","start":"2026-05-14T09:00:00Z","end":"2026-05-14T10:00:00Z","addMeet":true}"#)?
+        assert !reply.is_error
+        assert mcpg.testkit.compact(reply) == r#"{"id":"q1e5","summary":"Retro","conferenceData":{"status":"pending"}}"#
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "reusing a meeting code needs a confirmation that explains the consequence, then attaches without a re-read" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Post, EVENTS, 200, r#"{"id":"r3k8","conferenceData":{"conferenceId":"abc-defg-hij","createRequest":{"status":{"statusCode":"pending"}}}}"#)
+        let args = r#"{"accountId":"work","summary":"Office hours","start":"2026-05-15T09:00:00Z","end":"2026-05-15T10:00:00Z","meetingCode":"https://meet.google.com/ABC-defg-hij?pli=1""#
+        let gated = run_tool("calendar_create_event", "$args}")?
+        assert gated.is_error
+        assert mcpg.testkit.compact(gated) == "{\"code\":\"CONFIRMATION_REQUIRED\",\"message\":\"Confirmation required. Set confirm: true to attach an existing meeting code.\",\"details\":{\"operation\":\"attach an existing meeting code\",\"hint\":\"$REUSE_HINT\"}}"
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let reply = run_tool("calendar_create_event", "$args,\"confirm\":true}")?
+        assert !reply.is_error
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == ["POST $API/calendars/primary/events?sendUpdates=none&conferenceDataVersion=1"]
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"summary":"Office hours","start":{"dateTime":"2026-05-15T09:00:00Z"},"end":{"dateTime":"2026-05-15T10:00:00Z"},"conferenceData":{"conferenceId":"abc-defg-hij","conferenceSolution":{"key":{"type":"hangoutsMeet"}},"entryPoints":[{"entryPointType":"video","uri":"https://meet.google.com/abc-defg-hij","meetingCode":"abc-defg-hij"}]}}"#
+    }
+}
+
+test "guests and a reused meeting code are reported together in one confirmation" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        let gated = run_tool("calendar_create_event", r#"{"accountId":"work","summary":"Board prep","start":"2026-05-18T09:00:00Z","end":"2026-05-18T10:00:00Z","attendees":["tomas.lindqvist@northwind.example"],"meetingCode":"abc-defg-hij"}"#)?
+        assert mcpg.testkit.compact(gated) == "{\"code\":\"CONFIRMATION_REQUIRED\",\"message\":\"Confirmation required. Set confirm: true to create event with 1 attendee(s) and attach an existing meeting code.\",\"details\":{\"operation\":\"create event with 1 attendee(s) and attach an existing meeting code\",\"hint\":\"This will send calendar invitations. $REUSE_HINT\"}}"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "create event refuses two conferencing options, a malformed code and an unknown colour before calling Google" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        let base = r#"{"accountId":"work","summary":"Planning","start":"2026-05-19T09:00:00Z","end":"2026-05-19T10:00:00Z","confirm":true"#
+        let both = run_tool("calendar_create_event", "$base,\"addMeet\":true,\"meetingCode\":\"abc-defg-hij\"}")?
+        assert both.is_error && mcpg.testkit.compact(both) == r#"{"code":"VALIDATION_ERROR","message":"Only one conferencing option may be set, but addMeet and meetingCode were given.","details":{"field":"conferencing"}}"#
+        let malformed = run_tool("calendar_create_event", "$base,\"meetingCode\":\"not-a-code\"}")?
+        assert mcpg.testkit.compact(malformed) == r#"{"code":"VALIDATION_ERROR","message":"Invalid Google Meet meeting code: \"not-a-code\". Expected a code like \"abc-defg-hij\" or a https://meet.google.com/... URL.","details":{"field":"conferencing"}}"#
+        let colour = run_tool("calendar_create_event", "$base,\"colorId\":\"Crimson\"}")?
+        assert mcpg.testkit.compact(colour) == r#"{"code":"VALIDATION_ERROR","message":"Invalid event color: \"Crimson\". Use an id 1-11 or a Calendar colour name: Lavender (1), Sage (2), Grape (3), Flamingo (4), Banana (5), Tangerine (6), Peacock (7), Graphite (8), Blueberry (9), Basil (10), Tomato (11).","details":{"field":"colorId"}}"#
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "create event sends a colour id, resolves a colour name, and ignores the update-only options" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Post, EVENTS, 200, r#"{"id":"c7v4","colorId":"11"}"#)
+        let by_id = run_tool("calendar_create_event", r#"{"accountId":"work","summary":"Tax deadline","start":"2026-07-31","end":"2026-08-01","colorId":"11"}"#)?
+        assert mcpg.testkit.compact(by_id) == r#"{"id":"c7v4","colorId":"11"}"#
+        let _ = run_tool("calendar_create_event", r#"{"accountId":"work","summary":"Tax deadline","start":"2026-07-31","end":"2026-08-01","colorId":" tomato ","resetColor":true,"removeConferencing":true}"#)?
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"summary":"Tax deadline","start":{"date":"2026-07-31"},"end":{"date":"2026-08-01"},"colorId":"11"}"#
+        assert mcpg.testkit.body_text(sent[1]) == mcpg.testkit.body_text(sent[0])
+        assert mcpg.testkit.sent_lines()[1] == "POST $API/calendars/primary/events?sendUpdates=none"
+    }
+}
+
+test "update event patches only what changed, after checking the event has no guests" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "$EVENTS/u2j6", 200, r#"{"id":"u2j6","summary":"Gym"}"#)
+        mcpg.testkit.stub(http.Method.Patch, "$EVENTS/u2j6", 200, r#"{"id":"u2j6","summary":"Gym (legs)","location":"Cult Koramangala"}"#)
+        let reply = run_tool("calendar_update_event", r#"{"accountId":"home","eventId":"u2j6","summary":"Gym (legs)","location":"Cult Koramangala","description":""}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"id":"u2j6","summary":"Gym (legs)","location":"Cult Koramangala"}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == ["GET $API/calendars/primary/events/u2j6", "PATCH $API/calendars/primary/events/u2j6?sendUpdates=all"]
+        // An empty description is still a change: it clears the field.
+        assert mcpg.testkit.body_text(sent[1]) == r#"{"summary":"Gym (legs)","description":"","location":"Cult Koramangala"}"#
+    }
+}
+
+test "update event asks for a confirmation when the event already has guests, and skips the read once confirmed" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "$EVENTS/k9s4", 200, r#"{"id":"k9s4","attendees":[{"email":"tomas.lindqvist@northwind.example"},{"email":"farida.haidari@northwind.example"},{"email":"meera.iyer@northwind.example","self":true}]}"#)
+        mcpg.testkit.stub(http.Method.Patch, "$EVENTS/k9s4", 200, r#"{"id":"k9s4","start":{"dateTime":"2026-06-02T11:00:00+05:30"}}"#)
+        let args = r#"{"accountId":"work","eventId":"k9s4","start":"2026-06-02T11:00:00+05:30","end":"2026-06-02T12:00:00+05:30""#
+        let gated = run_tool("calendar_update_event", "$args}")?
+        assert gated.is_error
+        assert mcpg.testkit.compact(gated) == r#"{"code":"CONFIRMATION_REQUIRED","message":"Confirmation required. Set confirm: true to update event with 3 existing attendee(s).","details":{"operation":"update event with 3 existing attendee(s)","hint":"This event has attendees who will be notified of changes."}}"#
+        assert mcpg.testkit.sent_lines() == ["GET $API/calendars/primary/events/k9s4"]
+
+        http.ClientStubCtrl.clear_requests()
+        let reply = run_tool("calendar_update_event", "$args,\"confirm\":true}")?
+        assert !reply.is_error
+        let sent = http.ClientStubCtrl.requests()
+        // A patch needs no prior state, and a change of time must reach the guests.
+        assert mcpg.testkit.sent_lines() == ["PATCH $API/calendars/primary/events/k9s4?sendUpdates=all"]
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"start":{"dateTime":"2026-06-02T11:00:00+05:30","date":null},"end":{"dateTime":"2026-06-02T12:00:00+05:30","date":null}}"#
+    }
+}
+
+test "update event with a new guest list needs a confirmation without reading the event" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Patch, "$EVENTS/k9s4", 200, r#"{"id":"k9s4"}"#)
+        let args = r#"{"accountId":"work","eventId":"k9s4","attendees":["tomas.lindqvist@northwind.example"],"meetingCode":"abc-defg-hij""#
+        let gated = run_tool("calendar_update_event", "$args}")?
+        assert mcpg.testkit.compact(gated) == "{\"code\":\"CONFIRMATION_REQUIRED\",\"message\":\"Confirmation required. Set confirm: true to update event with 1 attendee(s) and attach an existing meeting code.\",\"details\":{\"operation\":\"update event with 1 attendee(s) and attach an existing meeting code\",\"hint\":\"This will send calendar notifications to attendees. $REUSE_HINT\"}}"
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let reply = run_tool("calendar_update_event", "$args,\"confirm\":true}")?
+        assert !reply.is_error
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == ["PATCH $API/calendars/primary/events/k9s4?sendUpdates=all&conferenceDataVersion=1"]
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"attendees":[{"email":"tomas.lindqvist@northwind.example"}],"conferenceData":{"conferenceId":"abc-defg-hij","conferenceSolution":{"key":{"type":"hangoutsMeet"}},"entryPoints":[{"entryPointType":"video","uri":"https://meet.google.com/abc-defg-hij","meetingCode":"abc-defg-hij"}]}}"#
+    }
+}
+
+test "update event gates a reused meeting code even when the event has no guests" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "$EVENTS/solo", 200, r#"{"id":"solo"}"#)
+        let gated = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"solo","meetingCode":"abc-defg-hij"}"#)?
+        assert mcpg.testkit.compact(gated) == "{\"code\":\"CONFIRMATION_REQUIRED\",\"message\":\"Confirmation required. Set confirm: true to attach an existing meeting code.\",\"details\":{\"operation\":\"attach an existing meeting code\",\"hint\":\"$REUSE_HINT\"}}"
+        assert mcpg.testkit.sent_lines() == ["GET $API/calendars/primary/events/solo"]
+    }
+}
+
+test "update event adds a Meet link to an event with no guests without a confirmation, and re-reads when pending" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/ops%40northwind.example/events/solo", 200, r#"{"id":"solo","hangoutLink":"https://meet.google.com/zxc-vbnm-asd"}"#)
+        mcpg.testkit.stub(http.Method.Patch, "/calendar/v3/calendars/ops%40northwind.example/events/solo", 200, r#"{"id":"solo","conferenceData":{"createRequest":{"status":{"statusCode":"pending"}}}}"#)
+        let reply = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"solo","calendarId":"ops@northwind.example","addMeet":true}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"id":"solo","hangoutLink":"https://meet.google.com/zxc-vbnm-asd"}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == [
+            "GET $API/calendars/ops%40northwind.example/events/solo",
+            "PATCH $API/calendars/ops%40northwind.example/events/solo?sendUpdates=all&conferenceDataVersion=1",
+            "GET $API/calendars/ops%40northwind.example/events/solo",
+        ]
+        let id = request_id_of(sent[1])?
+        assert mcpg.testkit.body_text(sent[1]) == "{\"conferenceData\":{\"createRequest\":{\"requestId\":\"$id\",\"conferenceSolutionKey\":{\"type\":\"hangoutsMeet\"}}}}"
+    }
+}
+
+test "update event clears a conference with an explicit null" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Patch, "$EVENTS/solo", 200, r#"{"id":"solo"}"#)
+        let reply = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"solo","removeConferencing":true,"confirm":true}"#)?
+        assert !reply.is_error
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == ["PATCH $API/calendars/primary/events/solo?sendUpdates=all&conferenceDataVersion=1"]
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"conferenceData":null}"#
+    }
+}
+
+test "update event refuses conflicting conferencing and colour options before calling Google" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        let conferencing = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"solo","meetingCode":"abc-defg-hij","removeConferencing":true,"confirm":true}"#)?
+        assert mcpg.testkit.compact(conferencing) == r#"{"code":"VALIDATION_ERROR","message":"Only one conferencing option may be set, but meetingCode and removeConferencing were given.","details":{"field":"conferencing"}}"#
+        let colour = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"solo","colorId":"5","resetColor":true}"#)?
+        assert mcpg.testkit.compact(colour) == r#"{"code":"VALIDATION_ERROR","message":"Only one of colorId and resetColor may be set, but both were given.","details":{"field":"colorId"}}"#
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a colour-only update needs no confirmation, reads nothing and notifies nobody" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Patch, "$EVENTS/k9s4", 200, r#"{"id":"k9s4","colorId":"10","attendees":[{"email":"tomas.lindqvist@northwind.example"}]}"#)
+        let recolour = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"k9s4","colorId":"Basil"}"#)?
+        assert mcpg.testkit.compact(recolour) == r#"{"id":"k9s4","attendees":[{"email":"tomas.lindqvist@northwind.example"}],"colorId":"10"}"#
+        let reset = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"k9s4","resetColor":true}"#)?
+        assert !reset.is_error
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == ["PATCH $API/calendars/primary/events/k9s4?sendUpdates=none", "PATCH $API/calendars/primary/events/k9s4?sendUpdates=none"]
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"colorId":"10"}"#
+        // Google needs null to clear a colour; an empty string is rejected.
+        assert mcpg.testkit.body_text(sent[1]) == r#"{"colorId":null}"#
+    }
+}
+
+test "a colour change bundled with a real change is still gated, and notifies guests once confirmed" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "$EVENTS/k9s4", 200, r#"{"id":"k9s4","attendees":[{"email":"tomas.lindqvist@northwind.example"}]}"#)
+        mcpg.testkit.stub(http.Method.Patch, "$EVENTS/k9s4", 200, r#"{"id":"k9s4"}"#)
+        let gated = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"k9s4","colorId":"4","summary":"Launch readiness (moved)"}"#)?
+        assert gated.is_error && (mcpg.j.get_str(std.json.Value.parse(gated.text)?, "code") ?? "") == "CONFIRMATION_REQUIRED"
+        let reply = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"k9s4","colorId":"4","summary":"Launch readiness (moved)","confirm":true}"#)?
+        assert !reply.is_error
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines()[1] == "PATCH $API/calendars/primary/events/k9s4?sendUpdates=all"
+        assert mcpg.testkit.body_text(sent[1]) == r#"{"summary":"Launch readiness (moved)","colorId":"4"}"#
+    }
+}
+
+test "update event converts between all-day and timed by nulling the variant it replaces" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Patch, "$EVENTS/d3f7", 200, r#"{"id":"d3f7"}"#)
+        let _ = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"d3f7","start":"2026-08-03","end":"2026-08-04","timeZone":"Europe/Stockholm","confirm":true}"#)?
+        let _ = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"d3f7","start":"2026-08-03T09:00:00","timeZone":"Europe/Stockholm","confirm":true}"#)?
+        let _ = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"d3f7","end":"2026-08-03T10:00:00+02:00","timeZone":"","confirm":true}"#)?
+        let sent = http.ClientStubCtrl.requests()
+        // To all-day: the time and its zone are cleared.
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"start":{"date":"2026-08-03","dateTime":null,"timeZone":null},"end":{"date":"2026-08-04","dateTime":null,"timeZone":null}}"#
+        // To timed with a zone: the date is cleared and the zone sent.
+        assert mcpg.testkit.body_text(sent[1]) == r#"{"start":{"dateTime":"2026-08-03T09:00:00","date":null,"timeZone":"Europe/Stockholm"}}"#
+        // No zone given: the event's own zone is left alone.
+        assert mcpg.testkit.body_text(sent[2]) == r#"{"end":{"dateTime":"2026-08-03T10:00:00+02:00","date":null}}"#
+    }
+}
+
+test "a time zone alone is a guest-visible argument but changes nothing in the patch" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "$EVENTS/d3f7", 200, r#"{"id":"d3f7"}"#)
+        mcpg.testkit.stub(http.Method.Patch, "$EVENTS/d3f7", 200, r#"{"id":"d3f7"}"#)
+        let _ = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"d3f7","timeZone":"Europe/Stockholm","colorId":"2"}"#)?
+        let sent = http.ClientStubCtrl.requests()
+        // Not colour-only by its arguments, so the guest check runs; colour-only by its body, so nobody is mailed.
+        assert mcpg.testkit.sent_lines() == ["GET $API/calendars/primary/events/d3f7", "PATCH $API/calendars/primary/events/d3f7?sendUpdates=none"]
+        assert mcpg.testkit.body_text(sent[1]) == r#"{"colorId":"2"}"#
+    }
+}
+
+test "update event reports a failed guest check and a failed patch as errors" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "$EVENTS/gone", 404, r#"{"error":{"code":404,"message":"Requested entity was not found."}}"#)
+        mcpg.testkit.stub(http.Method.Patch, "$EVENTS/frozen", 403, r#"{"error":{"code":403,"message":"You need to have writer access to this calendar."}}"#)
+        let missing = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"gone","summary":"Renamed"}"#)?
+        assert missing.is_error && (mcpg.j.get_str(std.json.Value.parse(missing.text)?, "code") ?? "") == "MESSAGE_NOT_FOUND"
+        let frozen = run_tool("calendar_update_event", r#"{"accountId":"work","eventId":"frozen","summary":"Renamed","confirm":true}"#)?
+        assert frozen.is_error && mcpg.testkit.compact(frozen) == r#"{"code":"UNKNOWN_ERROR","message":"You need to have writer access to this calendar."}"#
+    }
+}
+
+test "delete event removes an event without guests and notifies with sendUpdates all" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "$EVENTS/u2j6", 200, r#"{"id":"u2j6","summary":"Gym"}"#)
+        mcpg.testkit.stub(http.Method.Delete, "$EVENTS/u2j6", 204, "")
+        let reply = run_tool("calendar_delete_event", r#"{"accountId":"home","eventId":"u2j6"}"#)?
+        assert reply == mcpg.Reply { text: "{\n  \"success\": true,\n  \"message\": \"Event deleted\"\n}" }
+        assert mcpg.testkit.sent_lines() == ["GET $API/calendars/primary/events/u2j6", "DELETE $API/calendars/primary/events/u2j6?sendUpdates=all"]
+    }
+}
+
+test "delete event with guests needs a confirmation, then deletes on the named calendar" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/ops%40northwind.example/events/k9s4", 200, r#"{"id":"k9s4","attendees":[{"email":"tomas.lindqvist@northwind.example"},{"email":"farida.haidari@northwind.example"}]}"#)
+        mcpg.testkit.stub(http.Method.Delete, "/calendar/v3/calendars/ops%40northwind.example/events/k9s4", 204, "")
+        let args = r#"{"accountId":"work","eventId":"k9s4","calendarId":"ops@northwind.example""#
+        let gated = run_tool("calendar_delete_event", "$args}")?
+        assert gated.is_error
+        assert mcpg.testkit.compact(gated) == r#"{"code":"CONFIRMATION_REQUIRED","message":"Confirmation required. Set confirm: true to delete event with 2 attendee(s).","details":{"operation":"delete event with 2 attendee(s)","hint":"Attendees will be notified of the cancellation. Set confirm: true to proceed."}}"#
+        assert mcpg.testkit.sent_lines() == ["GET $API/calendars/ops%40northwind.example/events/k9s4"]
+        let reply = run_tool("calendar_delete_event", "$args,\"confirm\":true}")?
+        assert !reply.is_error
+        assert mcpg.testkit.sent_lines()[2] == "DELETE $API/calendars/ops%40northwind.example/events/k9s4?sendUpdates=all"
+    }
+}
+
+test "delete event reports a missing event" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "$EVENTS/gone", 404, r#"{"error":{"code":404,"message":"Requested entity was not found."}}"#)
+        let reply = run_tool("calendar_delete_event", r#"{"accountId":"work","eventId":"gone","confirm":true}"#)?
+        assert reply.is_error && (mcpg.j.get_str(std.json.Value.parse(reply.text)?, "code") ?? "") == "MESSAGE_NOT_FOUND"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "rsvp sets the response on the attendee marked self and keeps every other attendee field" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "$EVENTS/k9s4", 200, r#"{"id":"k9s4","summary":"Launch readiness","attendees":[{"email":"tomas.lindqvist@northwind.example","organizer":true,"responseStatus":"accepted"},{"email":"meera.iyer@northwind.example","self":true,"responseStatus":"needsAction","comment":"Travelling that week","additionalGuests":1},{"email":"new.joiner@northwind.example","self":true},{"email":"room-kaveri@resource.calendar.google.com","resource":true,"self":false}]}"#)
+        mcpg.testkit.stub(http.Method.Patch, "$EVENTS/k9s4", 200, r#"{"id":"k9s4","summary":"Launch readiness","attendees":[{"email":"meera.iyer@northwind.example","self":true,"responseStatus":"declined"}]}"#)
+        let reply = run_tool("calendar_rsvp", r#"{"accountId":"work","eventId":"k9s4","response":"declined"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"id":"k9s4","summary":"Launch readiness","attendees":[{"email":"meera.iyer@northwind.example","responseStatus":"declined","self":true}]}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == ["GET $API/calendars/primary/events/k9s4", "PATCH $API/calendars/primary/events/k9s4?sendUpdates=all"]
+        assert mcpg.testkit.body_text(sent[1]) == r#"{"attendees":[{"email":"tomas.lindqvist@northwind.example","organizer":true,"responseStatus":"accepted"},{"email":"meera.iyer@northwind.example","self":true,"responseStatus":"declined","comment":"Travelling that week","additionalGuests":1},{"email":"new.joiner@northwind.example","self":true,"responseStatus":"declined"},{"email":"room-kaveri@resource.calendar.google.com","resource":true,"self":false}]}"#
+    }
+}
+
+test "rsvp on an event without attendees patches an empty list, on the named calendar" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/ops%40northwind.example/events/solo", 200, r#"{"id":"solo"}"#)
+        mcpg.testkit.stub(http.Method.Patch, "/calendar/v3/calendars/ops%40northwind.example/events/solo", 200, r#"{"id":"solo"}"#)
+        let reply = run_tool("calendar_rsvp", r#"{"accountId":"home","eventId":"solo","response":"tentative","calendarId":"ops@northwind.example"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"id":"solo"}"#
+        assert mcpg.testkit.body_text(http.ClientStubCtrl.requests()[1]) == r#"{"attendees":[]}"#
+    }
+}
+
+test "move event posts the destination and defaults the source to the primary calendar" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Post, "$EVENTS/u2j6/move", 200, r#"{"id":"u2j6","summary":"Gym","organizer":{"email":"family@group.calendar.google.com","displayName":"Family"}}"#)
+        mcpg.testkit.stub(http.Method.Post, "/calendar/v3/calendars/ops%40northwind.example/events/u2j6/move", 200, r#"{"id":"u2j6"}"#)
+        let reply = run_tool("calendar_move_event", r#"{"accountId":"home","eventId":"u2j6","destinationCalendarId":"family@group.calendar.google.com"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"id":"u2j6","summary":"Gym","organizer":{"email":"family@group.calendar.google.com","displayName":"Family"}}"#
+        let _ = run_tool("calendar_move_event", r#"{"accountId":"home","eventId":"u2j6","destinationCalendarId":"primary","sourceCalendarId":"ops@northwind.example"}"#)?
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == [
+            "POST $API/calendars/primary/events/u2j6/move?destination=family%40group.calendar.google.com",
+            "POST $API/calendars/ops%40northwind.example/events/u2j6/move?destination=primary",
+        ]
+        assert mcpg.testkit.body_text(sent[0]) == ""
+    }
+}
+
+test "write tools are refused for an account that only reads calendars" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        mcpg.testkit.use_memory_config()
+        mcpg.testkit.add_account("acct-view", "tomas.lindqvist@northwind.example", .Some("viewer"), ["calendar:read"])?
+        let calls: Vec<(str, str)> = [
+            ("calendar_create_event", r#"{"accountId":"viewer","summary":"Sync","start":"2026-09-01","end":"2026-09-02"}"#),
+            ("calendar_update_event", r#"{"accountId":"viewer","eventId":"e","colorId":"1"}"#),
+            ("calendar_delete_event", r#"{"accountId":"viewer","eventId":"e","confirm":true}"#),
+            ("calendar_rsvp", r#"{"accountId":"viewer","eventId":"e","response":"accepted"}"#),
+            ("calendar_move_event", r#"{"accountId":"viewer","eventId":"e","destinationCalendarId":"c"}"#),
+        ]
+        for pair in calls {
+            let refused = run_tool(pair.0, pair.1)?
+            assert refused.is_error
+            assert (mcpg.j.get_str(std.json.Value.parse(refused.text)?, "message") ?? "") == "Account \"viewer\" is missing capability: calendar:write. Use google_reauth_account accountId=\"viewer\" capabilities=[\"calendar:read\",\"calendar:write\"] to add it without losing existing access."
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

@@ -1,0 +1,15 @@
+namespace mcpg
+
+test "a request line shows method, URL, content type and body, and never the token" {
+    let req = http.ClientRequest.post("https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=all").with_bearer("ya29.secret")?.with_json_body(r#"{"summary":"Design review"}"#)
+    let line = request_line(req)
+    assert line == r#"[mcp-google] request {"method":"POST","url":"https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=all","contentType":"application/json","body":"{\"summary\":\"Design review\"}"}"#
+    assert !line.contains("ya29")
+}
+
+test "a call to the token endpoint is logged without its body or query" {
+    let req = http.ClientRequest.post("https://oauth2.googleapis.com/revoke?token=ya29.secret").with_text_body("client_secret=GOCSPX-x&refresh_token=1//r")
+    let line = request_line(req)
+    assert line.contains(r#""url":"https://oauth2.googleapis.com/revoke""#) && line.contains(r#""body":"""#)
+    assert !line.contains("ya29") && !line.contains("GOCSPX") && !line.contains("1//r")
+}

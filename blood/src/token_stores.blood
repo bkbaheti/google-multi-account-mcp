@@ -1,0 +1,236 @@
+/// The two places tokens are kept on a real machine: the system keychain, and an encrypted
+/// file for machines without one.
+namespace mcpg.stores
+
+/// The keychain service name, shared with the TypeScript server so its saved tokens are found.
+pub const SERVICE_NAME: str = "mcp-google"
+
+priv const KEY_LENGTH: u64 = 32
+priv const NONCE_LENGTH: u64 = 12
+priv const SALT_LENGTH: u64 = 32
+priv const TAG_LENGTH: u64 = 16
+priv const ITERATIONS: u32 = 100_000
+
+priv fn broken(what: str) -> mcpg.Failure { mcpg.Failure { message: what.clone() } }
+
+priv fn derive_key(passphrase: str, salt: [u8]) -> Vec<u8> fails { mcpg.Failure } {
+    try { std.crypto.pbkdf2_hmac_sha256(passphrase, salt, ITERATIONS, KEY_LENGTH)? } catch { _ => fail broken("Could not derive the token encryption key") }
+}
+
+/// Encrypts `data` with AES-256-GCM under a key derived from `passphrase` (PBKDF2-SHA256,
+/// 100,000 rounds). The result is `salt:nonce:tag:ciphertext`, each part base64: the
+/// TypeScript server's file format with a 12-byte nonce, which that server reads too.
+pub fn encrypt(data: str, passphrase: str, salt: [u8], nonce: [u8]) -> str fails { mcpg.Failure } {
+    let key = derive_key(passphrase, salt)?
+    let sealed = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_seal(key, nonce, [], data, mut sealed)? } catch { _ => fail broken("Could not encrypt the token") }
+    let bytes = sealed.view_of()
+    let split = bytes.len() - TAG_LENGTH
+    "${mcpg.files.base64(salt)}:${mcpg.files.base64(nonce)}:${mcpg.files.base64(bytes[split..])}:${mcpg.files.base64(bytes[..split])}"
+}
+
+/// Reverses `encrypt`. Fails on a wrong passphrase, a damaged file, or a file the TypeScript
+/// server wrote with its 16-byte nonce, which Blood's AES-GCM does not accept.
+pub fn decrypt(text: str, passphrase: str) -> str fails { mcpg.Failure } {
+    let parts = text.trim().split(":")
+    if parts.len() != 4 { fail broken("Invalid encrypted data format") }
+    let .Some(salt) = mcpg.files.base64_decode(parts[0]) else { fail broken("Invalid encrypted data format") }
+    let .Some(nonce) = mcpg.files.base64_decode(parts[1]) else { fail broken("Invalid encrypted data format") }
+    let .Some(tag) = mcpg.files.base64_decode(parts[2]) else { fail broken("Invalid encrypted data format") }
+    let .Some(body) = mcpg.files.base64_decode(parts[3]) else { fail broken("Invalid encrypted data format") }
+    let key = derive_key(passphrase, salt)?
+    if nonce.len() != NONCE_LENGTH { fail broken("Unsupported token file: it uses a ${nonce.len()}-byte nonce") }
+    let sealed = std.bytes.Bytes.with_capacity(body.len() + tag.len())
+    sealed.push_bytes(body)
+    sealed.push_bytes(tag)
+    let plain = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_open(key, nonce, [], sealed, mut plain)? } catch { _ => fail broken("Could not decrypt the token") }
+    try { plain.to_str()? } catch { std.Malformed { .. } => fail broken("Could not decrypt the token") }
+}
+
+/// The token file for an account: a hash of the ID keeps odd characters out of the name.
+pub fn file_path(dir: str, account_id: str) -> str {
+    let digest = std.enc.hex_str(std.crypto.sha256(account_id))
+    std.path.join(dir, "token-${digest[0..16]}.enc")
+}
+
+/// The passphrase used when `MCP_GOOGLE_PASSPHRASE` is not set: machine-specific, so tokens
+/// are still encrypted at rest.
+pub fn default_passphrase() -> str needs { std.sys.Env } {
+    let host = try { std.sys.Env.hostname()? } catch { std.sys.IoError { .. } => "" }
+    let user = std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "")
+    "mcp-google-$host-$user"
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Tokens in `dir`, one encrypted file per account, readable only by the owner.
+pub layer mcpg.Tokens.File(move dir: str, move passphrase: str): mcpg.Tokens needs { std.sys.Fs, std.sys.Random } {
+    fn load(account_id: str) -> Option<mcpg.TokenData> {
+        let path = file_path(dir, account_id)
+        let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+        let plain = try { decrypt(text, passphrase)? } catch { mcpg.Failure { .. } => return .None }
+        let root = try { std.json.Value.parse(plain)? } catch { std.json.Bad { .. } => return .None }
+        if mcpg.j.get_str(root, "accountId") != .Some(account_id.clone()) { return .None }
+        let .Some(token) = mcpg.j.get(root, "token") else { return .None }
+        mcpg.TokenData.from_value(token)
+    }
+    fn save(account_id: str, token: mcpg.TokenData) fails { mcpg.Failure } {
+        let salt = try { std.sys.Random.bytes(SALT_LENGTH)? } catch { std.os.Errno { .. } => fail broken("Could not read random bytes") }
+        let nonce = try { std.sys.Random.bytes(NONCE_LENGTH)? } catch { std.os.Errno { .. } => fail broken("Could not read random bytes") }
+        let data = mcpg.j.compact(mcpg.j.obj([("accountId", mcpg.j.s(account_id)), ("token", token.to_value())]))
+        let sealed = encrypt(data, passphrase, salt, nonce)?
+        try {
+            if !std.sys.Fs.exists(dir)? {
+                let above = std.path.parent(dir) ?? ""
+                if above != "" { std.sys.Fs.make_dir_all(above)? }
+                std.sys.Fs.create_dir_mode(dir, 448)?
+            }
+            write_private(file_path(dir, account_id), sealed)?
+        } catch { std.sys.IoError { .. } => fail broken("Could not write the token file in $dir") }
+    }
+    fn remove(account_id: str) fails { mcpg.Failure } {
+        let path = file_path(dir, account_id)
+        try {
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        } catch { std.sys.IoError { .. } => fail broken("Could not remove the token file in $dir") }
+    }
+    fn kind() -> str { "encrypted-file" }
+}
+
+/// One keychain command and what it printed.
+priv struct Ran {
+    code: u64
+    stdout: str
+    stderr: str
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        .Code(code) => code.to_u64(),
+        _ => 255,
+    }
+}
+
+priv fn run(argv: Vec<str>, input: Option<str>) -> Ran needs { std.sys.Process } fails { mcpg.Failure } {
+    // `std.sys.command` keeps standard output, which is where a lookup prints the secret.
+    let command = std.sys.command(argv.get_cloned(0) ?? "")
+    for n in 1..argv.len() { std.sys.arg(mut command, argv[n]) }
+    try {
+        match input {
+            .None => {
+                let output = std.sys.Process.run_status(command)?
+                Ran { code: exit_code(output.status), stdout: output.stdout.clone(), stderr: output.stderr.clone() }
+            },
+            .Some(text) => {
+                let child = std.sys.spawn_stdin(command)?
+                let wrote: Option<()> = try child.write_all(text)
+                child.close_stdin()
+                let output = std.sys.PipeChild.close(move child)?
+                Ran { code: if wrote is .Some(_) { exit_code(output.status) } else { 255 }, stdout: output.stdout.clone(), stderr: output.stderr.clone() }
+            },
+        }
+    } catch { std.sys.IoError { .. } => fail broken("Keychain storage not available") }
+}
+
+priv fn on_mac() -> bool { std.os.target() is .MacOs }
+
+/// macOS prints a secret holding bytes outside plain text as hexadecimal. A stored token is
+/// JSON, so it starts with `{`; anything else is tried as hexadecimal.
+priv fn secret_text(printed: str) -> str {
+    let text = printed.trim()
+    if text.starts_with("{") { return text }
+    let bytes = try { std.enc.hex_decode_vec(text)? } catch { std.Malformed { .. } => return text }
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => text }
+}
+
+/// Reads a keychain secret. `None` when there is no such entry.
+pub fn keychain_get(service: str, account_id: str) -> Option<str> needs { std.sys.Process } fails { mcpg.Failure } {
+    let ran = lookup(service, account_id)?
+    if ran.code != 0 || ran.stdout.trim() == "" { return .None }
+    .Some(secret_text(ran.stdout))
+}
+
+/// `security -i` reads commands in lines of at most 4,095 bytes and would run the rest of a
+/// longer line as a second command.
+pub fn keychain_line_fits(line: str) -> bool { line.len() <= 4000 }
+
+/// Stores a keychain secret. The secret goes to the tool on standard input, never on its
+/// command line, where other local users could read it.
+pub fn keychain_set(service: str, account_id: str, secret: str) needs { std.sys.Process } fails { mcpg.Failure } {
+    let ran = if on_mac() {
+        let line = "add-generic-password -U -s $service -a $account_id -X ${std.enc.hex_str(secret)}\n"
+        if !keychain_line_fits(line) { fail broken("This token is too long for the macOS keychain tool. Set MCP_GOOGLE_TOKEN_STORE=file to keep tokens in an encrypted file.") }
+        run(["/usr/bin/security", "-i"], .Some(line))?
+    } else {
+        run(["secret-tool", "store", "--label=$service/$account_id", "service", service.clone(), "account", account_id.clone()], .Some(secret.clone()))?
+    }
+    if ran.code != 0 { fail broken("Could not save the token to the keychain") }
+}
+
+pub fn keychain_remove(service: str, account_id: str) needs { std.sys.Process } fails { mcpg.Failure } {
+    let _ = if on_mac() {
+        run(["/usr/bin/security", "delete-generic-password", "-s", service.clone(), "-a", account_id.clone()], .None)?
+    } else {
+        run(["secret-tool", "clear", "service", service.clone(), "account", account_id.clone()], .None)?
+    }
+}
+
+priv fn lookup(service: str, account_id: str) -> Ran needs { std.sys.Process } fails { mcpg.Failure } {
+    if on_mac() {
+        run(["/usr/bin/security", "find-generic-password", "-s", service.clone(), "-a", account_id.clone(), "-w"], .None)?
+    } else {
+        run(["secret-tool", "lookup", "service", service.clone(), "account", account_id.clone()], .None)?
+    }
+}
+
+/// Whether a lookup for a missing entry answered "not found" rather than failing. On macOS
+/// `security` exits 44 for a missing item. `secret-tool` exits 1 and prints nothing; with no
+/// Secret Service to talk to it exits 1 too, but says why on standard error.
+pub fn probe_means_available(mac: bool, code: u64, stderr: str) -> bool {
+    if code == 0 { return true }
+    if mac { code == 44 } else { code == 1 && stderr.trim() == "" }
+}
+
+/// Whether the keychain can be used on this machine.
+pub fn keychain_available() -> bool needs { std.sys.Process } {
+    match try lookup(SERVICE_NAME, "__test__") {
+        .Ok(ran) => probe_means_available(on_mac(), ran.code, ran.stderr),
+        .Err(_) => false,
+    }
+}
+
+/// Account IDs are UUIDs. Anything else is refused before it reaches a keychain command.
+priv fn safe_id(account_id: str) -> bool {
+    if account_id == "" { return false }
+    for n in 0..account_id.len() {
+        let c = account_id.byte(n)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '@'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Tokens in the system keychain: macOS Keychain through `security`, the Secret Service on
+/// Linux through `secret-tool`.
+pub layer mcpg.Tokens.Keychain: mcpg.Tokens needs { std.sys.Process } {
+    fn load(account_id: str) -> Option<mcpg.TokenData> fails { mcpg.Failure } {
+        if !safe_id(account_id) { return .None }
+        let .Some(secret) = keychain_get(SERVICE_NAME, account_id)? else { return .None }
+        let root = try { std.json.Value.parse(secret)? } catch { std.json.Bad { .. } => return .None }
+        mcpg.TokenData.from_value(root)
+    }
+    fn save(account_id: str, token: mcpg.TokenData) fails { mcpg.Failure } {
+        if !safe_id(account_id) { fail broken("Invalid account ID for keychain storage") }
+        keychain_set(SERVICE_NAME, account_id, mcpg.j.compact(token.to_value()))?
+    }
+    fn remove(account_id: str) fails { mcpg.Failure } {
+        if !safe_id(account_id) { return }
+        keychain_remove(SERVICE_NAME, account_id)?
+    }
+    fn kind() -> str { "keychain" }
+}

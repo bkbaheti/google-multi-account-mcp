@@ -1,0 +1,8 @@
+namespace mcpg.cache
+
+test "the hit rate prints as a percentage with two decimals" {
+    assert Stats {}.hit_rate() == "0.00%"
+    assert Stats { hits: 2, misses: 1 }.hit_rate() == "66.67%"
+    assert Stats { hits: 1 }.hit_rate() == "100.00%"
+    assert Stats { hits: 1, misses: 19 }.hit_rate() == "5.00%"
+}

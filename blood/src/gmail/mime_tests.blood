@@ -1,0 +1,157 @@
+namespace mcpg.gmail.mime
+
+priv fn built(options: Options) -> str needs { std.sys.Random } { std.text.from_utf8_lossy(build(options)) }
+
+/// The text between `from` and the next `until` after it; empty when either is missing.
+priv fn between(text: str, from: str, until: str) -> str {
+    let start = try { text.find(from)? } catch { NotFound { .. } => return "" }
+    let begin = start + from.len()
+    let end = try { text.find_from(until, begin)? } catch { NotFound { .. } => return "" }
+    text[begin..end].clone()
+}
+
+priv fn count(text: str, needle: str) -> u64 {
+    text.split(needle).len() - 1
+}
+
+priv fn note() -> Options {
+    Options { to: "priya.nair@example.org", subject: "Quarterly roadmap review", body: "Hi Priya,\n\nAgenda:\n- budget\n- hiring\n\nThanks,\nArjun" }
+}
+
+test "ASCII header values stay as they are" {
+    assert encode_header("Quarterly roadmap review") == "Quarterly roadmap review"
+    assert encode_header("") == ""
+}
+
+test "non-ASCII header values become RFC 2047 encoded words" {
+    assert encode_header("Café menu") == "=?UTF-8?B?Q2Fmw6kgbWVudQ==?="
+    assert encode_header("Update — “final” draft") == "=?UTF-8?B?${mcpg.files.base64("Update — “final” draft")}?="
+    assert encode_header("日本語の件名").starts_with("=?UTF-8?B?")
+}
+
+test "a single newline becomes a line break and a blank line a new paragraph" {
+    assert text_to_html("Regards,\nArjun") == "<p>Regards,<br>Arjun</p>"
+    assert text_to_html("First point.\n\nSecond point.") == "<p>First point.</p>\r\n<p>Second point.</p>"
+    assert text_to_html("One line only") == "<p>One line only</p>"
+}
+
+test "runs of blank lines collapse and a trailing newline leaves no empty paragraph" {
+    assert text_to_html("Intro\n\n\n\nOutro") == "<p>Intro</p>\r\n<p>Outro</p>"
+    assert text_to_html("Intro\n") == "<p>Intro</p>"
+    assert text_to_html("\n\nIntro\n\n   \n\nOutro\n\n") == "<p>Intro</p>\r\n<p>Outro</p>"
+    assert text_to_html("") == ""
+}
+
+test "CRLF and bare CR are normalised before converting" {
+    assert text_to_html("a\r\nb\rc\r\n\r\nd") == "<p>a<br>b<br>c</p>\r\n<p>d</p>"
+    assert to_crlf("a\nb\r\nc\rd") == "a\r\nb\r\nc\r\nd"
+}
+
+test "body text is escaped so it cannot inject markup" {
+    assert text_to_html("<script>alert(1)</script> & co") == "<p>&lt;script&gt;alert(1)&lt;/script&gt; &amp; co</p>"
+    assert text_to_html("She said \"ship it\"") == "<p>She said &quot;ship it&quot;</p>"
+}
+
+test "base64 is chunked into 76-character lines" {
+    let data = ""
+    for _ in 0..40 { data.push("QUJD") }
+    let chunked = std.text.from_utf8_lossy(chunk_base64(data))
+    let lines = chunked.split("\r\n")
+    assert lines.len() == 3
+    assert lines[0].len() == 76 && lines[1].len() == 76 && lines[2].len() == 8
+    assert std.text.from_utf8_lossy(chunk_base64("QUJD")) == "QUJD"
+}
+
+test "a plain-text body is sent as multipart/alternative with the text kept byte for byte" {
+    provide { std.sys.Random.Fixed } {
+        let text = built(note())
+        let marker = between(text, "Content-Type: multipart/alternative; boundary=\"", "\"")
+        assert marker.starts_with("----=_Part_") && marker.len() == 35
+        assert text.starts_with("To: priya.nair@example.org\r\nSubject: Quarterly roadmap review\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"$marker\"\r\n\r\n--$marker\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\nHi Priya,\r\n\r\nAgenda:\r\n- budget\r\n- hiring\r\n\r\nThanks,\r\nArjun\r\n\r\n--$marker\r\nContent-Type: text/html; charset=utf-8\r\n")
+        assert text.ends_with("<p>Hi Priya,</p>\r\n<p>Agenda:<br>- budget<br>- hiring</p>\r\n<p>Thanks,<br>Arjun</p>\r\n\r\n--$marker--")
+        assert !text.contains("format=flowed")
+        assert (text.find("text/plain") ?? 0) < (text.find("text/html") ?? 0)
+    }
+}
+
+test "cc, bcc and threading headers appear only when given" {
+    provide { std.sys.Random.Fixed } {
+        let plain = built(note())
+        assert !plain.contains("Cc:") && !plain.contains("Bcc:") && !plain.contains("In-Reply-To:") && !plain.contains("References:")
+        let full = built(Options {
+            to: "priya.nair@example.org",
+            subject: "Re: Quarterly roadmap review",
+            body: "Works for me.",
+            cc: "dev.leads@example.org",
+            bcc: "archive@example.org",
+            in_reply_to: "<CAF1x9k@mail.example.org>",
+            references: "<CAF1x9a@mail.example.org> <CAF1x9k@mail.example.org>",
+        })
+        assert full.starts_with("To: priya.nair@example.org\r\nCc: dev.leads@example.org\r\nBcc: archive@example.org\r\nSubject: Re: Quarterly roadmap review\r\nIn-Reply-To: <CAF1x9k@mail.example.org>\r\nReferences: <CAF1x9a@mail.example.org> <CAF1x9k@mail.example.org>\r\nMIME-Version: 1.0\r\n")
+    }
+}
+
+test "an html body is sent as one text/html part with the markup untouched" {
+    provide { std.sys.Random.Fixed } {
+        let text = built(Options { to: "priya.nair@example.org", subject: "Launch", body: "<h1>Launch</h1>\n<p>Tuesday & after</p>", body_format: "html" })
+        assert text == "To: priya.nair@example.org\r\nSubject: Launch\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<h1>Launch</h1>\n<p>Tuesday & after</p>"
+    }
+}
+
+test "a non-ASCII subject is encoded in the built message" {
+    provide { std.sys.Random.Fixed } {
+        let text = built(Options { to: "priya.nair@example.org", subject: "Budget — “final”", body: "See attached." })
+        assert text.contains("Subject: =?UTF-8?B?${mcpg.files.base64("Budget — “final”")}?=\r\n")
+        assert !text.contains("Subject: Budget")
+    }
+}
+
+test "attachments nest the alternative body inside multipart/mixed with a different boundary" {
+    provide { std.sys.Random.Live } {
+        let options = note()
+        options.attachments = [
+            Attachment { filename: "roadmap.pdf", mime_type: "application/pdf", data: "JVBERi0xLjQK" },
+            Attachment { filename: "résumé.txt", mime_type: "text/plain", data: "aGVsbG8=" },
+        ]
+        let text = built(options)
+        let outer = between(text, "Content-Type: multipart/mixed; boundary=\"", "\"")
+        let inner = between(text, "Content-Type: multipart/alternative; boundary=\"", "\"")
+        assert outer.len() == 35 && inner.len() == 35 && outer != inner
+        assert (text.find("multipart/mixed") ?? 0) < (text.find("multipart/alternative") ?? 0)
+        assert text.contains("\r\n\r\n--$outer\r\nContent-Type: multipart/alternative; boundary=\"$inner\"\r\n\r\n--$inner\r\nContent-Type: text/plain; charset=utf-8\r\n")
+        assert text.contains("Thanks,\r\nArjun\r\n\r\n--$inner\r\n")
+        assert text.contains("--$inner--\r\n\r\n--$outer\r\nContent-Type: application/pdf; name=\"roadmap.pdf\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"roadmap.pdf\"\r\n\r\nJVBERi0xLjQK\r\n\r\n--$outer\r\n")
+        let encoded = "=?UTF-8?B?${mcpg.files.base64("résumé.txt")}?="
+        assert text.contains("Content-Type: text/plain; name=\"$encoded\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"$encoded\"\r\n\r\naGVsbG8=\r\n\r\n--$outer--")
+        assert text.ends_with("--$outer--")
+        assert count(text, "--$outer\r\n") == 3
+    }
+}
+
+test "an html body with an attachment has no alternative wrapper" {
+    provide { std.sys.Random.Fixed } {
+        let text = built(Options { to: "priya.nair@example.org", subject: "Report", body: "<p>Attached.</p>", body_format: "html", attachments: [Attachment { filename: "q3.csv", mime_type: "text/csv", data: "YSxiCg==" }] })
+        let outer = between(text, "Content-Type: multipart/mixed; boundary=\"", "\"")
+        assert !text.contains("multipart/alternative")
+        assert text.contains("--$outer\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<p>Attached.</p>\r\n\r\n--$outer\r\nContent-Type: text/csv; name=\"q3.csv\"")
+    }
+}
+
+test "each message gets its own boundary" {
+    provide { std.sys.Random.Live } {
+        assert boundary() != boundary()
+    }
+}
+
+test "raw is base64url of the message and a draft body carries the thread when given" {
+    provide { std.sys.Random.Fixed } {
+        let encoded = raw(note())
+        assert !encoded.contains("+") && !encoded.contains("/") && !encoded.contains("=")
+        assert mcpg.files.base64_decode(encoded) == .Some(build(note()))
+        assert mcpg.j.keys(draft_body(note(), "")) == ["message"]
+        let threaded = draft_body(note(), "18c2f0a7b3d94e61")
+        let message = mcpg.j.get(threaded, "message") ?? mcpg.j.null()
+        assert mcpg.j.keys(message) == ["raw", "threadId"]
+        assert mcpg.j.get_str(message, "threadId") == .Some("18c2f0a7b3d94e61")
+    }
+}

@@ -1,0 +1,33 @@
+namespace mcpg.text
+
+test "lower-casing changes ASCII letters only" {
+    assert lower("Work-MAIL 2") == "work-mail 2"
+    assert lower("Zoë") == "zoë"
+}
+
+test "numbers print in URLs without a needless fraction" {
+    assert number(20.0) == "20"
+    assert number(250.0) == "250"
+    assert number(0.0) == "0"
+    assert number(-3.0) == "-3"
+    assert number(2.5) == "2.5"
+    assert bool_word(true) == "true" && bool_word(false) == "false"
+}
+
+test "a JSON number prints as JavaScript prints it in text" {
+    assert js_number(mcpg.j.parse_or_null("5")) == "5"
+    assert js_number(mcpg.j.parse_or_null("5.0")) == "5"
+    assert js_number(mcpg.j.parse_or_null("2.5")) == "2.5"
+    assert js_number(mcpg.j.s("5")) == ""
+}
+
+test "length and prefix count UTF-16 code units" {
+    assert utf16_len("budget") == 6
+    assert utf16_len("früh") == 4
+    assert utf16_len("ok 🎉") == 5
+    assert utf16_prefix("früh am Morgen", 4) == "früh"
+    assert utf16_prefix("ok 🎉 done", 5) == "ok 🎉"
+    assert utf16_prefix("ok 🎉 done", 4) == "ok "
+    assert utf16_prefix("short", 99) == "short"
+    assert utf16_prefix("short", 0) == ""
+}

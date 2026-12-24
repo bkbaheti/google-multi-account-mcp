@@ -1,0 +1,217 @@
+/// The Calendar read tools against stubbed Google replies.
+namespace mcpg.calendar
+
+priv const STANDUP: str = r#"{"id":"7kq2m9vd3fh1","summary":"Platform standup","description":"Daily sync","location":"Room Kaveri","start":{"dateTime":"2026-03-09T09:30:00+05:30","timeZone":"Asia/Kolkata"},"end":{"dateTime":"2026-03-09T09:45:00+05:30","timeZone":"Asia/Kolkata"},"status":"confirmed","creator":{"email":"meera.iyer@northwind.example","self":true},"organizer":{"email":"meera.iyer@northwind.example","displayName":"Meera Iyer"},"attendees":[{"email":"meera.iyer@northwind.example","organizer":true,"self":true,"responseStatus":"accepted"},{"email":"tomas.lindqvist@northwind.example","displayName":"Tomas Lindqvist","responseStatus":"needsAction"},{"email":"room-kaveri@resource.calendar.google.com","resource":true,"responseStatus":"weird"}],"recurrence":["RRULE:FREQ=DAILY"],"recurringEventId":"7kq2m9vd3fh1_R","htmlLink":"https://www.google.com/calendar/event?eid=N2txMm05","created":"2026-01-05T04:10:11.000Z","updated":"2026-03-01T08:00:00.000Z","hangoutLink":"https://meet.google.com/kpd-wxyz-rmn","conferenceData":{"conferenceId":"kpd-wxyz-rmn","conferenceSolution":{"name":"Google Meet","key":{"type":"hangoutsMeet"},"iconUri":"https://fonts.gstatic.com/s/i/productlogos/meet_2020q4/v6/web-512dp/logo_meet_2020q4_color_2x_web_512dp.png"},"entryPoints":[{"entryPointType":"video","uri":"https://meet.google.com/kpd-wxyz-rmn","label":"meet.google.com/kpd-wxyz-rmn"},{"entryPointType":"phone","uri":"tel:+91-80-7127-9912","pin":"482913557","regionCode":"IN"}],"notes":"Dial in if the room is taken"},"colorId":"7","etag":"\"3345\"","kind":"calendar#event"}"#
+
+test "get event returns the modelled fields in order and drops the rest" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/primary/events/7kq2m9vd3fh1", 200, STANDUP)
+        let reply = run_tool("calendar_get_event", r#"{"accountId":"work","eventId":"7kq2m9vd3fh1"}"#)?
+        assert !reply.is_error
+        assert mcpg.testkit.compact(reply) == r#"{"id":"7kq2m9vd3fh1","summary":"Platform standup","description":"Daily sync","location":"Room Kaveri","start":{"dateTime":"2026-03-09T09:30:00+05:30","timeZone":"Asia/Kolkata"},"end":{"dateTime":"2026-03-09T09:45:00+05:30","timeZone":"Asia/Kolkata"},"status":"confirmed","creator":{"email":"meera.iyer@northwind.example"},"organizer":{"email":"meera.iyer@northwind.example","displayName":"Meera Iyer"},"attendees":[{"email":"meera.iyer@northwind.example","responseStatus":"accepted","organizer":true,"self":true},{"email":"tomas.lindqvist@northwind.example","displayName":"Tomas Lindqvist","responseStatus":"needsAction"},{"email":"room-kaveri@resource.calendar.google.com"}],"recurrence":["RRULE:FREQ=DAILY"],"recurringEventId":"7kq2m9vd3fh1_R","htmlLink":"https://www.google.com/calendar/event?eid=N2txMm05","created":"2026-01-05T04:10:11.000Z","updated":"2026-03-01T08:00:00.000Z","hangoutLink":"https://meet.google.com/kpd-wxyz-rmn","conferenceData":{"conferenceId":"kpd-wxyz-rmn","conferenceSolution":{"name":"Google Meet","type":"hangoutsMeet","iconUri":"https://fonts.gstatic.com/s/i/productlogos/meet_2020q4/v6/web-512dp/logo_meet_2020q4_color_2x_web_512dp.png"},"entryPoints":[{"entryPointType":"video","uri":"https://meet.google.com/kpd-wxyz-rmn","label":"meet.google.com/kpd-wxyz-rmn"},{"entryPointType":"phone","uri":"tel:+91-80-7127-9912","pin":"482913557","regionCode":"IN"}],"notes":"Dial in if the room is taken"},"colorId":"7"}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == ["GET $API/calendars/primary/events/7kq2m9vd3fh1"]
+        assert sent[0].headers.get("authorization") == .Some("Bearer token-acct-work")
+    }
+}
+
+test "a bare event prints as two-space JSON and omits colour and conference fields" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/team%40northwind.example/events/4bh8", 200, r#"{"id":"4bh8","summary":"Quarter close","start":{"date":"2026-03-31"},"end":{"date":"2026-04-01"},"attendees":[],"recurrence":[],"summaryOverride":""}"#)
+        let reply = run_tool("calendar_get_event", r#"{"accountId":"home","eventId":"4bh8","calendarId":"team@northwind.example"}"#)?
+        assert reply.text == "{\n  \"id\": \"4bh8\",\n  \"summary\": \"Quarter close\",\n  \"start\": {\n    \"date\": \"2026-03-31\"\n  },\n  \"end\": {\n    \"date\": \"2026-04-01\"\n  }\n}"
+        assert mcpg.testkit.sent_lines() == ["GET $API/calendars/team%40northwind.example/events/4bh8"]
+    }
+}
+
+test "a pending conference reports its status instead of an empty conference" {
+    let event = convert_event(std.json.Value.parse(r#"{"id":"9zr1","conferenceData":{"createRequest":{"requestId":"b1","conferenceSolutionKey":{"type":"hangoutsMeet"},"status":{"statusCode":"pending"}}}}"#)?)
+    assert mcpg.j.compact(event) == r#"{"id":"9zr1","conferenceData":{"status":"pending"}}"#
+    assert mcpg.j.compact(convert_event(std.json.Value.parse("{}")?)) == r#"{"id":""}"#
+}
+
+test "list events defaults to the primary calendar, single events by start time, twenty at most" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/primary/events", 200, r#"{"items":[{"id":"a1","summary":"Design review","colorId":"3"},{"id":"a2","summary":"Lunch with Farida"}],"nextPageToken":"CiAKGjBp"}"#)
+        let reply = run_tool("calendar_list_events", r#"{"accountId":"home"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"events":[{"id":"a1","summary":"Design review","colorId":"3"},{"id":"a2","summary":"Lunch with Farida"}],"nextPageToken":"CiAKGjBp"}"#
+        assert mcpg.testkit.sent_lines() == ["GET $API/calendars/primary/events?singleEvents=true&orderBy=startTime&maxResults=20"]
+    }
+}
+
+test "list events forwards the calendar, time range, page size and page token" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/ops%40northwind.example/events", 200, "{}")
+        let reply = run_tool("calendar_list_events", r#"{"accountId":"work","calendarId":"ops@northwind.example","timeMin":"2026-03-01T00:00:00Z","timeMax":"2026-03-31T23:59:59Z","maxResults":5,"pageToken":"next-1","query":"ignored here"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"events":[]}"#
+        assert mcpg.testkit.sent_lines() == ["GET $API/calendars/ops%40northwind.example/events?singleEvents=true&orderBy=startTime&maxResults=5&timeMin=2026-03-01T00%3A00%3A00Z&timeMax=2026-03-31T23%3A59%3A59Z&pageToken=next-1"]
+    }
+}
+
+test "search events sends the query text and never a page token" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/primary/events", 200, r#"{"items":[{"id":"s1","summary":"Budget review with finance"}]}"#)
+        let reply = run_tool("calendar_search_events", r#"{"accountId":"work","query":"budget review","maxResults":3,"timeMin":"2026-01-01T00:00:00Z","pageToken":"never-sent"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"events":[{"id":"s1","summary":"Budget review with finance"}]}"#
+        assert mcpg.testkit.sent_lines() == ["GET $API/calendars/primary/events?q=budget%20review&singleEvents=true&orderBy=startTime&maxResults=3&timeMin=2026-01-01T00%3A00%3A00Z"]
+    }
+}
+
+test "list calendars reports the access role, a derived canEdit and the visibility fields" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/users/me/calendarList", 200, r##"{"items":[{"id":"meera.iyer@northwind.example","summary":"Meera Iyer","timeZone":"Asia/Kolkata","primary":true,"accessRole":"owner","backgroundColor":"#9fe1e7","selected":true},{"id":"c_188f@group.calendar.google.com","summary":"Northwind holidays","summaryOverride":"Office closed","description":"Company holidays","accessRole":"reader","hidden":true,"deleted":false},{"id":"ext@partner.example","summary":"Partner rota","accessRole":"freeBusyReader"},{"id":"shared@northwind.example","summary":"Launch plan","accessRole":"writerWithoutPrivateAccess"},{"id":"w@northwind.example","summary":"Writers","accessRole":"writer"},{"summary":null}]}"##)
+        let reply = run_tool("calendar_list_calendars", r#"{"accountId":"work"}"#)?
+        assert mcpg.testkit.compact(reply) == r##"{"calendars":[{"id":"meera.iyer@northwind.example","summary":"Meera Iyer","timeZone":"Asia/Kolkata","primary":true,"accessRole":"owner","canEdit":true,"backgroundColor":"#9fe1e7","selected":true},{"id":"c_188f@group.calendar.google.com","summary":"Northwind holidays","description":"Company holidays","summaryOverride":"Office closed","accessRole":"reader","canEdit":false,"hidden":true,"deleted":false},{"id":"ext@partner.example","summary":"Partner rota","accessRole":"freeBusyReader","canEdit":false},{"id":"shared@northwind.example","summary":"Launch plan","accessRole":"writerWithoutPrivateAccess","canEdit":true},{"id":"w@northwind.example","summary":"Writers","accessRole":"writer","canEdit":true},{"id":"","summary":""}]}"##
+        // No parameters when none were asked for, so Google's defaults apply.
+        assert mcpg.testkit.sent_lines() == ["GET $API/users/me/calendarList"]
+    }
+}
+
+test "list calendars pages, and holds the page size between 1 and 250" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/users/me/calendarList", 200, r#"{"items":[],"nextPageToken":"page-2"}"#)
+        let reply = run_tool("calendar_list_calendars", r#"{"accountId":"work","maxResults":1000,"pageToken":"page-1","showHidden":true,"showDeleted":false}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"calendars":[],"nextPageToken":"page-2"}"#
+        let _ = run_tool("calendar_list_calendars", r#"{"accountId":"work","maxResults":12.5}"#)?
+        let _ = run_tool("calendar_list_calendars", r#"{"accountId":"work","maxResults":0}"#)?
+        let _ = run_tool("calendar_list_calendars", r#"{"accountId":"work","maxResults":-4}"#)?
+        assert mcpg.testkit.sent_lines() == [
+            "GET $API/users/me/calendarList?maxResults=250&pageToken=page-1&showHidden=true&showDeleted=false",
+            "GET $API/users/me/calendarList?maxResults=13",
+            "GET $API/users/me/calendarList?maxResults=1",
+            "GET $API/users/me/calendarList?maxResults=1",
+        ]
+    }
+}
+
+test "free/busy posts the calendars to check and returns their busy blocks" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Post, "/calendar/v3/freeBusy", 200, r#"{"kind":"calendar#freeBusy","calendars":{"tomas.lindqvist@northwind.example":{"busy":[{"start":"2026-03-09T04:00:00Z","end":"2026-03-09T05:00:00Z"},{"start":"2026-03-09T09:00:00Z"}]},"primary":{"busy":[]},"gone@northwind.example":{"errors":[{"domain":"global","reason":"notFound"}]}}}"#)
+        let reply = run_tool("calendar_freebusy", r#"{"accountId":"work","timeMin":"2026-03-09T00:00:00Z","timeMax":"2026-03-10T00:00:00Z","calendarIds":["tomas.lindqvist@northwind.example","primary","gone@northwind.example"]}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"calendars":{"tomas.lindqvist@northwind.example":{"busy":[{"start":"2026-03-09T04:00:00Z","end":"2026-03-09T05:00:00Z"},{"start":"2026-03-09T09:00:00Z","end":""}]},"primary":{"busy":[]},"gone@northwind.example":{"busy":[]}}}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.sent_lines() == ["POST $API/freeBusy"]
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"timeMin":"2026-03-09T00:00:00Z","timeMax":"2026-03-10T00:00:00Z","items":[{"id":"tomas.lindqvist@northwind.example"},{"id":"primary"},{"id":"gone@northwind.example"}]}"#
+        assert sent[0].headers.get("content-type") == .Some("application/json")
+    }
+}
+
+test "free/busy checks the primary calendar when none is named" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Post, "/calendar/v3/freeBusy", 200, "{}")
+        let reply = run_tool("calendar_freebusy", r#"{"accountId":"work","timeMin":"2026-03-09T00:00:00Z","timeMax":"2026-03-10T00:00:00Z"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"calendars":{}}"#
+        assert mcpg.testkit.body_text(http.ClientStubCtrl.requests()[0]) == r#"{"timeMin":"2026-03-09T00:00:00Z","timeMax":"2026-03-10T00:00:00Z","items":[{"id":"primary"}]}"#
+    }
+}
+
+test "list colours names the event colours, leaves calendar colours unnamed and orders ids as numbers" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/colors", 200, r##"{"kind":"calendar#colors","updated":"2012-02-14T00:00:00.000Z","calendar":{"3":{"background":"#f83a22","foreground":"#000000"},"1":{"background":"#ac725e","foreground":"#1d1d1d"}},"event":{"11":{"background":"#dc2127","foreground":"#1d1d1d"},"10":{"background":"#51b749","foreground":"#1d1d1d"},"2":{"background":"#7ae7bf"},"12":{"background":"#123456","foreground":"#ffffff"}}}"##)
+        let reply = run_tool("calendar_list_colors", r#"{"accountId":"work"}"#)?
+        assert mcpg.testkit.compact(reply) == r##"{"event":{"2":{"background":"#7ae7bf","name":"Sage"},"10":{"background":"#51b749","foreground":"#1d1d1d","name":"Basil"},"11":{"background":"#dc2127","foreground":"#1d1d1d","name":"Tomato"},"12":{"background":"#123456","foreground":"#ffffff"}},"calendar":{"1":{"background":"#ac725e","foreground":"#1d1d1d"},"3":{"background":"#f83a22","foreground":"#000000"}},"updated":"2012-02-14T00:00:00.000Z"}"##
+        assert mcpg.testkit.sent_lines() == ["GET $API/colors"]
+    }
+}
+
+test "an empty palette reply still has both palettes" {
+    assert mcpg.j.compact(convert_colors(std.json.Value.parse("{}")?)) == r#"{"event":{},"calendar":{}}"#
+}
+
+test "an account with only calendar:write may read events but not list calendars, colours or free/busy" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/primary/events", 200, "{}")
+        assert !run_tool("calendar_list_events", r#"{"accountId":"home"}"#)?.is_error
+        assert !run_tool("calendar_search_events", r#"{"accountId":"home","query":"dentist"}"#)?.is_error
+
+        let refused = run_tool("calendar_list_calendars", r#"{"accountId":"home"}"#)?
+        assert refused.is_error
+        let error = std.json.Value.parse(refused.text)?
+        assert mcpg.j.get_str(error, "code") == .Some("CAPABILITY_INSUFFICIENT")
+        assert mcpg.j.get_str(error, "message") == .Some("Account \"home\" is missing capability: calendar:read. Use google_reauth_account accountId=\"home\" capabilities=[\"calendar:write\",\"calendar:read\"] to add it without losing existing access.\n\nAlternatively, these already-connected account(s) already hold calendar:read and could be used for this call directly, at no cost of a new consent screen: work.")
+        assert mcpg.j.compact(mcpg.j.get(error, "details") ?? mcpg.j.null()) == r#"{"accountRef":"home","missing":["calendar:read"],"currentCapabilities":["calendar:write"],"suggestedCapabilities":["calendar:write","calendar:read"],"retryable":false,"reauthHelps":true,"requiresHumanApproval":true,"alternativeAccounts":[{"id":"acct-work","alias":"work"}]}"#
+        assert run_tool("calendar_list_colors", r#"{"accountId":"home"}"#)?.is_error
+        assert run_tool("calendar_freebusy", r#"{"accountId":"home","timeMin":"2026-03-09T00:00:00Z","timeMax":"2026-03-10T00:00:00Z"}"#)?.is_error
+        // Only the two allowed reads reached Google.
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "an account with no calendar capability is told to add calendar:read for a read, never calendar:write" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        mcpg.testkit.use_memory_config()
+        mcpg.testkit.add_account("acct-mail", "farida.haidari@northwind.example", .None, ["mail:read"])?
+        let refused = run_tool("calendar_get_event", r#"{"accountId":"farida.haidari@northwind.example","eventId":"e1"}"#)?
+        let message = mcpg.j.get_str(std.json.Value.parse(refused.text)?, "message") ?? ""
+        assert message == "Account \"farida.haidari@northwind.example\" is missing capability: calendar:read. Use google_reauth_account accountId=\"farida.haidari@northwind.example\" capabilities=[\"mail:read\",\"calendar:read\"] to add it without losing existing access."
+        assert !message.contains("calendar:write")
+        let write = run_tool("calendar_rsvp", r#"{"accountId":"acct-mail","eventId":"e1","response":"accepted"}"#)?
+        assert (mcpg.j.get_str(std.json.Value.parse(write.text)?, "message") ?? "").starts_with("Account \"acct-mail\" is missing capability: calendar:write.")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "an unknown account is refused before any request, and a non-calendar tool is not handled" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        let reply = run_tool("calendar_list_events", r#"{"accountId":"nobody"}"#)?
+        assert reply.is_error
+        assert reply.text == "{\n  \"code\": \"ACCOUNT_NOT_FOUND\",\n  \"message\": \"Account not found: nobody\",\n  \"details\": {\n    \"accountId\": \"nobody\"\n  }\n}"
+        assert call("drive_get_file", std.json.Value.parse(r#"{"accountId":"work"}"#)?) == .None
+        assert call("calendar_nope", std.json.Value.parse(r#"{"accountId":"work"}"#)?) == .None
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "Google's errors are classified by their message" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/primary/events/gone", 404, r#"{"error":{"code":404,"message":"Not Found","errors":[{"domain":"global","reason":"notFound","message":"Not Found"}]}}"#)
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/primary/events/missing", 404, r#"{"error":{"code":404,"message":"Requested entity was not found."}}"#)
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/primary/events/busy", 403, r#"{"error":{"code":403,"message":"Calendar usage limits exceeded: rate limit reached"}}"#)
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/primary/events/locked", 403, r#"{"error":{"code":403,"message":"The caller is forbidden from this calendar"}}"#)
+        mcpg.testkit.stub(http.Method.Get, "/calendar/v3/calendars/primary/events/down", 503, "upstream connect error")
+
+        let plain = run_tool("calendar_get_event", r#"{"accountId":"work","eventId":"gone"}"#)?
+        assert plain.is_error && mcpg.testkit.compact(plain) == r#"{"code":"UNKNOWN_ERROR","message":"Not Found"}"#
+        let missing = run_tool("calendar_get_event", r#"{"accountId":"work","eventId":"missing"}"#)?
+        assert mcpg.testkit.compact(missing) == r#"{"code":"MESSAGE_NOT_FOUND","message":"Requested entity was not found.","details":{"originalError":"Requested entity was not found."}}"#
+        let limited = run_tool("calendar_get_event", r#"{"accountId":"work","eventId":"busy"}"#)?
+        assert mcpg.testkit.compact(limited) == r#"{"code":"RATE_LIMITED","message":"Rate limited. Please try again later.","details":{"originalError":"Calendar usage limits exceeded: rate limit reached"}}"#
+        let locked = run_tool("calendar_get_event", r#"{"accountId":"work","eventId":"locked"}"#)?
+        assert mcpg.testkit.compact(locked) == r#"{"code":"CAPABILITY_INSUFFICIENT","message":"Permission denied. The account may need additional capabilities.","details":{"originalError":"The caller is forbidden from this calendar"}}"#
+        let down = run_tool("calendar_get_event", r#"{"accountId":"work","eventId":"down"}"#)?
+        assert mcpg.testkit.compact(down) == r#"{"code":"UNKNOWN_ERROR","message":"Request failed with status code 503"}"#
+    }
+}
+
+test "an account whose token is gone fails by name without calling Google" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed_accounts()?
+        mcpg.Tokens.remove("acct-work")?
+        let reply = run_tool("calendar_list_colors", r#"{"accountId":"work"}"#)?
+        assert reply.is_error && mcpg.testkit.compact(reply) == r#"{"code":"UNKNOWN_ERROR","message":"No token found for account acct-work"}"#
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a config file that cannot be parsed is reported as plain text" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        mcpg.testkit.use_memory_config()
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/config.json", "{broken")?
+        let reply = run_tool("calendar_list_events", r#"{"accountId":"work"}"#)?
+        assert reply == mcpg.Reply { text: "Invalid JSON in config file: /cfg/config.json", is_error: true }
+    }
+}

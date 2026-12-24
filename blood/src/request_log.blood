@@ -1,0 +1,53 @@
+/// An optional log of outgoing requests, for comparing this server's calls with the
+/// TypeScript server's. Set `MCP_GOOGLE_TRACE_REQUESTS` to turn it on.
+namespace mcpg
+
+priv fn body_text(body: http.ClientBody) -> str {
+    match body {
+        .Empty => "",
+        .Bytes { data } => std.text.from_utf8_lossy(data),
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+    }
+}
+
+priv fn method_name(method: http.Method) -> str {
+    match method {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Head => "HEAD",
+        _ => "OTHER",
+    }
+}
+
+priv fn content_type(req: http.ClientRequest) -> str {
+    let named = req.headers.get("content-type") ?? ""
+    if named != "" { return named }
+    if req.body is .Json { .. } { "application/json" } else { "" }
+}
+
+/// One request as a log line: method, URL, content type and body. The `Authorization` header
+/// is never written, and neither is the body of a call to Google's token endpoints, which
+/// holds the client secret and refresh token.
+pub fn request_line(req: http.ClientRequest) -> str {
+    let secret = req.url.starts_with("https://oauth2.googleapis.com/")
+    let line = mcpg.j.obj([
+        ("method", mcpg.j.s(method_name(req.method))),
+        ("url", mcpg.j.s(if secret { req.url.split("?")[0].clone() } else { req.url.clone() })),
+        ("contentType", mcpg.j.s(content_type(req))),
+        ("body", mcpg.j.s(if secret { "" } else { body_text(req.body) })),
+    ])
+    "[mcp-google] request ${mcpg.j.compact(line)}"
+}
+
+/// Writes each request to standard error when `on` is true.
+pub layer RequestLog(on: bool): http.Client needs { http.Client, std.sys.Stdio } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if on { std.sys.Stdio.eprintln(request_line(req)) }
+        http.Client.open(req)?
+    }
+    ..
+}

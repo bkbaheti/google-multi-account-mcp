@@ -1,0 +1,92 @@
+/// Google Drive tools. Names, descriptions and argument schemas as `tools/list` shows them.
+namespace mcpg.catalog
+
+pub fn drive() -> Vec<mcpg.ToolDef> {
+    [
+        mcpg.ToolDef {
+            name: "drive_list_shared_drives",
+            description: r#"List the Shared Drives (Team Drives) the user is a member of. Use the returned drive IDs as the folderId argument to drive_list_files to browse a Shared Drive, or as driveId on drive_search_files to scope a search."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"pageSize":{"description":"Maximum number of drives to return (default: 50, max: 100)","type":"number"},"pageToken":{"description":"Token for pagination","type":"string"}},"required":["accountId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_search_files",
+            description: r#"Search for files in Google Drive. Searches across My Drive and all Shared Drives the user is a member of by default; pass driveId to scope the search to a single Shared Drive (discover IDs with drive_list_shared_drives). Supports shorthand syntax: type:document, type:spreadsheet, type:pdf, type:folder, type:image, type:video, type:audio (converted to mimeType queries), and content:keyword (searches inside file contents via fullText). Also accepts raw Drive API query syntax (e.g., "name contains 'report'")."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"query":{"type":"string","description":"Drive search query (e.g., \"name contains 'report'\")"},"maxResults":{"description":"Maximum number of results (default: 20)","type":"number"},"pageToken":{"description":"Token for pagination","type":"string"},"driveId":{"description":"Restrict search to a single Shared Drive (omit to search My Drive + all Shared Drives)","type":"string"}},"required":["accountId","query"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_list_files",
+            description: r#"List files in a Google Drive folder. If no folderId is provided, lists files in the user's My Drive root. To list a Shared Drive's top level, pass the Shared Drive ID as folderId (discover IDs with drive_list_shared_drives)."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"folderId":{"description":"Folder ID, or a Shared Drive ID for its top level (default: My Drive root)","type":"string"},"maxResults":{"description":"Maximum number of results (default: 20)","type":"number"},"pageToken":{"description":"Token for pagination","type":"string"}},"required":["accountId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_get_file",
+            description: r#"Get metadata for a Google Drive file (name, size, type, owners, sharing status, etc.)"#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"fileId":{"type":"string","description":"The file ID"}},"required":["accountId","fileId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_get_file_content",
+            description: r#"Get a preview of file content from Google Drive (default: first 10,000 characters). Returns truncated text with metadata (fileName, totalSize, truncated flag). For full content use drive_get_full_file_content. For large/binary files prefer drive_download_file to save to disk instead."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"fileId":{"type":"string","description":"The file ID"},"maxChars":{"description":"Maximum characters to return (default: 10000). Set higher only if you need more context.","type":"number"}},"required":["accountId","fileId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_get_full_file_content",
+            description: r#"WARNING: Returns the ENTIRE file content — can be very large and may overload your context window. Only use this when you genuinely need the complete file (e.g., for analysis or transformation). Prefer drive_get_file_content (preview) for browsing, or drive_download_file to save large files to disk."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"fileId":{"type":"string","description":"The file ID"}},"required":["accountId","fileId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_get_comments",
+            description: r#"Read the comments on a Google Drive file (Doc, Sheet, Slide), including the document text each comment is anchored to, the author, timestamps, resolved status, and replies. Use this to review feedback left on a shared document. An account holding only drive:appfiles (drive.file) can read comments on files this server created, but not on files it did not create (e.g., shared with it by another app or person) — re-authorize with google_reauth_account to add drive:read if you hit a permission error on such a file."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"fileId":{"type":"string","description":"The Drive file ID"},"pageSize":{"description":"Maximum number of comments to return (default: 20, max: 100)","type":"number"},"pageToken":{"description":"Token for pagination","type":"string"},"includeResolved":{"description":"Include comments already marked resolved (default: true). Resolved comments are filtered out after Drive paginates, so with includeResolved: false a page can come back empty while unresolved comments still remain — keep paging while nextPageToken is present rather than treating an empty page as \"no comments\".","type":"boolean"}},"required":["accountId","fileId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_get_comment_replies",
+            description: r#"Read the replies to a single comment on a Google Drive file. drive_get_comments already returns replies inline, so use this only when a comment has more replies than that inline list returned."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"fileId":{"type":"string","description":"The Drive file ID"},"commentId":{"type":"string","description":"The parent comment ID (from drive_get_comments)"},"pageSize":{"description":"Maximum number of replies to return (default: 20, max: 100)","type":"number"},"pageToken":{"description":"Token for pagination","type":"string"}},"required":["accountId","fileId","commentId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_download_file",
+            description: r#"Download a file from Google Drive and save it to a local directory. Google Workspace files (Docs, Sheets, Slides) are exported — by default to plain formats (txt, csv, png) which discard comments and formatting. Pass exportMimeType to choose a richer format instead: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" (.docx, preserves a Doc's comments and formatting), "application/pdf" (.pdf, rendered, no comments), or "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" (.xlsx) for a Sheet."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"fileId":{"type":"string","description":"The file ID to download"},"outputDir":{"type":"string","description":"Absolute path to the local directory where the file will be saved"},"fileName":{"description":"Override the file name (default: original name from Drive). For Workspace files, include the export extension.","type":"string"},"exportMimeType":{"description":"Export format for Google Workspace files (e.g. \"application/pdf\"). The file extension is derived from it. Only valid for Workspace files; omit for regular files.","type":"string"}},"required":["accountId","fileId","outputDir"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_upload_file",
+            description: r#"Upload a file to Google Drive. Provide content as UTF-8 text, base64-encoded binary (set isBase64: true), or a local file path (the server reads the file from disk)."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"name":{"type":"string","description":"File name including extension"},"content":{"description":"File content (UTF-8 text or base64-encoded binary). Provide this OR filePath.","type":"string"},"mimeType":{"type":"string","description":"MIME type of the file (e.g., \"text/plain\", \"application/pdf\")"},"parentFolderId":{"description":"Parent folder ID (default: root)","type":"string"},"isBase64":{"description":"Set to true if content is base64-encoded (only used with content, not filePath)","type":"boolean"},"filePath":{"description":"Absolute path to file on disk (provide this OR content). Server reads the file directly.","type":"string"}},"required":["accountId","name","mimeType"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_create_folder",
+            description: r#"Create a new folder in Google Drive."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"name":{"type":"string","description":"Folder name"},"parentFolderId":{"description":"Parent folder ID (default: root)","type":"string"}},"required":["accountId","name"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_move_file",
+            description: r#"Move a file to a different folder in Google Drive."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"fileId":{"type":"string","description":"The file ID to move"},"newParentId":{"type":"string","description":"The destination folder ID"}},"required":["accountId","fileId","newParentId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_copy_file",
+            description: r#"Create a copy of a file in Google Drive. Optionally specify a new name for the copy."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"fileId":{"type":"string","description":"The file ID to copy"},"name":{"description":"Name for the copy (default: \"Copy of [original name]\")","type":"string"}},"required":["accountId","fileId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_rename_file",
+            description: r#"Rename a file in Google Drive."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"fileId":{"type":"string","description":"The file ID to rename"},"name":{"type":"string","description":"New file name"}},"required":["accountId","fileId","name"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_trash_file",
+            description: r#"Move a file to trash in Google Drive."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"fileId":{"type":"string","description":"The file ID to trash"}},"required":["accountId","fileId"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_share_file",
+            description: r#"Share a Google Drive file by creating a permission. Requires confirm: true as a safety gate since sharing exposes the file to others."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"fileId":{"type":"string","description":"The file ID to share"},"type":{"type":"string","enum":["user","group","domain","anyone"],"description":"Permission type"},"role":{"type":"string","enum":["owner","organizer","fileOrganizer","writer","commenter","reader"],"description":"Permission role"},"emailAddress":{"description":"Email address (required for user/group type)","type":"string"},"domain":{"description":"Domain (required for domain type)","type":"string"},"sendNotification":{"description":"Send notification email (default: false)","type":"boolean"},"confirm":{"description":"Set to true to confirm sharing","type":"boolean"}},"required":["accountId","fileId","type","role"]}"#,
+        },
+        mcpg.ToolDef {
+            name: "drive_update_permissions",
+            description: r#"Update an existing permission on a Google Drive file. Requires confirm: true as a safety gate since permission changes affect access control."#,
+            schema: r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"accountId":{"type":"string","description":"The Google account ID, alias, or email"},"fileId":{"type":"string","description":"The file ID"},"permissionId":{"type":"string","description":"The permission ID to update"},"role":{"type":"string","enum":["owner","organizer","fileOrganizer","writer","commenter","reader"],"description":"New role"},"confirm":{"description":"Set to true to confirm permission update","type":"boolean"}},"required":["accountId","fileId","permissionId","role"]}"#,
+        },
+    ]
+}

@@ -1,0 +1,447 @@
+/// Gmail REST calls. Each function sends one request with the account's access token and
+/// returns Google's reply trimmed to the fields the tools show.
+namespace mcpg.gmail.client
+
+priv const BASE: str = "https://gmail.googleapis.com/gmail/v1/users/me"
+
+priv fn url(path: str) -> str { "$BASE$path" }
+
+/// The headers as `{ name, value }` pairs, or `None` when there are none.
+priv fn headers_of(part: std.json.Value) -> Option<std.json.Value> {
+    let .Some(list) = mcpg.j.present(part, "headers") else { return .None }
+    let out: Vec<std.json.Value> = []
+    for h in mcpg.j.items(list) {
+        out.push(mcpg.j.obj([("name", mcpg.j.s(mcpg.j.text(h, "name"))), ("value", mcpg.j.s(mcpg.j.text(h, "value")))]))
+    }
+    if out.len() == 0 { .None } else { .Some(mcpg.j.arr(out)) }
+}
+
+priv fn body_of(body: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    mcpg.j.copy_filled(mut o, body, "data")
+    mcpg.j.copy_present(mut o, body, "size")
+    mcpg.j.copy_filled(mut o, body, "attachmentId")
+    o.finish()
+}
+
+priv fn parts_of(part: std.json.Value) -> Option<std.json.Value> {
+    let .Some(list) = mcpg.j.present(part, "parts") else { return .None }
+    let out: Vec<std.json.Value> = []
+    for p in mcpg.j.items(list) { out.push(part_of(p)) }
+    if out.len() == 0 { .None } else { .Some(mcpg.j.arr(out)) }
+}
+
+priv fn part_of(part: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    mcpg.j.copy_filled(mut o, part, "partId")
+    mcpg.j.copy_filled(mut o, part, "mimeType")
+    mcpg.j.copy_filled(mut o, part, "filename")
+    if headers_of(part) is .Some(headers) { o.push("headers", headers) }
+    if mcpg.j.truthy(part, "body") is .Some(body) { o.push("body", body_of(body)) }
+    if parts_of(part) is .Some(parts) { o.push("parts", parts) }
+    o.finish()
+}
+
+priv fn payload_of(payload: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if headers_of(payload) is .Some(headers) { o.push("headers", headers) }
+    mcpg.j.copy_filled(mut o, payload, "mimeType")
+    if mcpg.j.truthy(payload, "body") is .Some(body) { o.push("body", body_of(body)) }
+    if parts_of(payload) is .Some(parts) { o.push("parts", parts) }
+    o.finish()
+}
+
+/// A message as the tools use it: `id`, `threadId` and whichever of `labelIds`, `snippet`,
+/// `internalDate`, `sizeEstimate` and `payload` Google sent.
+pub fn message_of(m: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", mcpg.j.s(mcpg.j.text(m, "id")))
+    o.push("threadId", mcpg.j.s(mcpg.j.text(m, "threadId")))
+    mcpg.j.copy_present(mut o, m, "labelIds")
+    mcpg.j.copy_filled(mut o, m, "snippet")
+    mcpg.j.copy_filled(mut o, m, "internalDate")
+    mcpg.j.copy_truthy(mut o, m, "sizeEstimate")
+    if mcpg.j.truthy(m, "payload") is .Some(payload) { o.push("payload", payload_of(payload)) }
+    o.finish()
+}
+
+/// The value of a header, matching its name without regard to case.
+pub fn header(message: std.json.Value, name: str) -> Option<str> {
+    let .Some(payload) = mcpg.j.get(message, "payload") else { return .None }
+    let .Some(headers) = mcpg.j.get(payload, "headers") else { return .None }
+    let wanted = mcpg.text.lower(name)
+    for h in mcpg.j.items(headers) {
+        if mcpg.text.lower(mcpg.j.text(h, "name")) == wanted { return .Some(mcpg.j.text(h, "value")) }
+    }
+    .None
+}
+
+/// Base64url text decoded as UTF-8; bytes that are not UTF-8 become replacement characters.
+pub fn decode_body(data: str) -> str {
+    std.text.from_utf8_lossy(mcpg.files.base64_decode(data) ?? [])
+}
+
+priv fn find_part(parts: std.json.Value, mime_type: str) -> Option<std.json.Value> {
+    for part in mcpg.j.items(parts) {
+        if mcpg.j.get_str(part, "mimeType") == .Some(mime_type.clone()) { return .Some(part.clone()) }
+        if mcpg.j.get(part, "parts") is .Some(inner) {
+            if find_part(inner, mime_type) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+priv fn part_text(part: std.json.Value) -> Option<str> {
+    let .Some(body) = mcpg.j.get(part, "body") else { return .None }
+    let .Some(data) = mcpg.j.filled(body, "data") else { return .None }
+    .Some(decode_body(data))
+}
+
+/// The plain-text body: the message's own body, else its first `text/plain` part.
+pub fn text_body(message: std.json.Value) -> Option<str> {
+    let .Some(payload) = mcpg.j.get(message, "payload") else { return .None }
+    if part_text(payload) is .Some(direct) { return .Some(direct) }
+    let .Some(parts) = mcpg.j.get(payload, "parts") else { return .None }
+    let .Some(found) = find_part(parts, "text/plain") else { return .None }
+    part_text(found)
+}
+
+/// The HTML body: the first `text/html` part.
+pub fn html_body(message: std.json.Value) -> Option<str> {
+    let .Some(payload) = mcpg.j.get(message, "payload") else { return .None }
+    let .Some(parts) = mcpg.j.get(payload, "parts") else { return .None }
+    let .Some(found) = find_part(parts, "text/html") else { return .None }
+    part_text(found)
+}
+
+/// The query for a message or thread read. Gmail honours `metadataHeaders` only for
+/// `format=metadata`, so they are sent only then, and an empty list counts as none.
+pub fn read_query(format: str, metadata_headers: Vec<str>) -> Vec<(str, str)> {
+    let query: Vec<(str, str)> = [("format", format.clone())]
+    if format == "metadata" {
+        for name in metadata_headers { query.push(("metadataHeaders", name.clone())) }
+    }
+    query
+}
+
+/// What a search asks for. `max_results` is the number as text.
+pub struct Search {
+    pub query: str
+    pub max_results: str = "20"
+    pub page_token: str = ""
+}
+
+pub fn search(token: str, s: Search) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let query: Vec<(str, str)> = [("q", s.query.clone()), ("maxResults", s.max_results.clone()), ("includeSpamTrash", "false")]
+    if s.page_token != "" { query.push(("pageToken", s.page_token.clone())) }
+    let data = mcpg.api.get(token, url("/messages"), query)?
+    let messages: Vec<std.json.Value> = []
+    if mcpg.j.present(data, "messages") is .Some(list) {
+        for m in mcpg.j.items(list) {
+            messages.push(mcpg.j.obj([("id", mcpg.j.s(mcpg.j.text(m, "id"))), ("threadId", mcpg.j.s(mcpg.j.text(m, "threadId")))]))
+        }
+    }
+    let o = std.json.object()
+    o.push("messages", mcpg.j.arr(messages))
+    mcpg.j.copy_filled(mut o, data, "nextPageToken")
+    mcpg.j.copy_present(mut o, data, "resultSizeEstimate")
+    o.finish()
+}
+
+pub fn get_message(token: str, message_id: str, format: str, metadata_headers: Vec<str>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    message_of(mcpg.api.get(token, url("/messages/${mcpg.api.segment(message_id)}"), read_query(format, metadata_headers))?)
+}
+
+/// A thread: `id`, `historyId` when present, and its messages when Google sent any.
+pub fn get_thread(token: str, thread_id: str, format: str, metadata_headers: Vec<str>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let data = mcpg.api.get(token, url("/threads/${mcpg.api.segment(thread_id)}"), read_query(format, metadata_headers))?
+    let o = std.json.object()
+    o.push("id", mcpg.j.s(mcpg.j.text(data, "id")))
+    mcpg.j.copy_filled(mut o, data, "historyId")
+    if mcpg.j.present(data, "messages") is .Some(list) {
+        let messages: Vec<std.json.Value> = []
+        for m in mcpg.j.items(list) { messages.push(message_of(m)) }
+        o.push("messages", mcpg.j.arr(messages))
+    }
+    o.finish()
+}
+
+/// A draft reply cut down to `{ id, message: { id?, threadId? } }`.
+priv fn draft_of(data: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", mcpg.j.s(mcpg.j.text(data, "id")))
+    if mcpg.j.truthy(data, "message") is .Some(m) {
+        let message = std.json.object()
+        mcpg.j.copy_filled(mut message, m, "id")
+        mcpg.j.copy_filled(mut message, m, "threadId")
+        o.push("message", message.finish())
+    }
+    o.finish()
+}
+
+/// A draft with its content: adds `labelIds`, `snippet` and `payload` to the message.
+priv fn full_draft_of(data: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", mcpg.j.s(mcpg.j.text(data, "id")))
+    if mcpg.j.truthy(data, "message") is .Some(m) {
+        let message = std.json.object()
+        mcpg.j.copy_filled(mut message, m, "id")
+        mcpg.j.copy_filled(mut message, m, "threadId")
+        mcpg.j.copy_present(mut message, m, "labelIds")
+        mcpg.j.copy_filled(mut message, m, "snippet")
+        if mcpg.j.truthy(m, "payload") is .Some(payload) { message.push("payload", payload_of(payload)) }
+        o.push("message", message.finish())
+    }
+    o.finish()
+}
+
+/// Creates a draft from a ready request body (`mcpg.gmail.mime.draft_body`).
+pub fn create_draft(token: str, body: std.json.Value) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    draft_of(mcpg.api.with_json(http.Method.Post, token, url("/drafts"), [], body)?)
+}
+
+pub fn update_draft(token: str, draft_id: str, body: std.json.Value) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    draft_of(mcpg.api.with_json(http.Method.Put, token, url("/drafts/${mcpg.api.segment(draft_id)}"), [], body)?)
+}
+
+pub fn get_draft(token: str, draft_id: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    full_draft_of(mcpg.api.get(token, url("/drafts/${mcpg.api.segment(draft_id)}"), [("format", "full")])?)
+}
+
+/// Sends a draft. Returns `{ id, threadId, labelIds? }` of the sent message.
+pub fn send_draft(token: str, draft_id: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let data = mcpg.api.with_json(http.Method.Post, token, url("/drafts/send"), [], mcpg.j.obj([("id", mcpg.j.s(draft_id))]))?
+    let o = std.json.object()
+    o.push("id", mcpg.j.s(mcpg.j.text(data, "id")))
+    o.push("threadId", mcpg.j.s(mcpg.j.text(data, "threadId")))
+    mcpg.j.copy_present(mut o, data, "labelIds")
+    o.finish()
+}
+
+priv fn delete(token: str, path: str) needs { http.Client } fails { mcpg.Failure } {
+    let _ = mcpg.api.send(mcpg.api.Request { method: http.Method.Delete, url: url(path), token: token.clone() })?
+}
+
+pub fn delete_draft(token: str, draft_id: str) needs { http.Client } fails { mcpg.Failure } {
+    delete(token, "/drafts/${mcpg.api.segment(draft_id)}")?
+}
+
+priv fn label_of(label: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", mcpg.j.s(mcpg.j.text(label, "id")))
+    o.push("name", mcpg.j.s(mcpg.j.text(label, "name")))
+    o.push("type", mcpg.j.s(if mcpg.j.get_str(label, "type") == .Some("system") { "system" } else { "user" }))
+    mcpg.j.copy_filled(mut o, label, "messageListVisibility")
+    mcpg.j.copy_filled(mut o, label, "labelListVisibility")
+    if mcpg.j.truthy(label, "color") is .Some(c) {
+        let color = std.json.object()
+        mcpg.j.copy_filled(mut color, c, "textColor")
+        mcpg.j.copy_filled(mut color, c, "backgroundColor")
+        o.push("color", color.finish())
+    }
+    o.finish()
+}
+
+pub fn list_labels(token: str) -> Vec<std.json.Value> needs { http.Client } fails { mcpg.Failure } {
+    let data = mcpg.api.get(token, url("/labels"), [])?
+    let out: Vec<std.json.Value> = []
+    if mcpg.j.present(data, "labels") is .Some(list) {
+        for label in mcpg.j.items(list) { out.push(label_of(label)) }
+    }
+    out
+}
+
+pub fn modify_labels(token: str, message_id: str, add: Vec<str>, remove: Vec<str>) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let body = mcpg.j.obj([("addLabelIds", mcpg.j.strs(add)), ("removeLabelIds", mcpg.j.strs(remove))])
+    message_of(mcpg.api.with_json(http.Method.Post, token, url("/messages/${mcpg.api.segment(message_id)}/modify"), [], body)?)
+}
+
+/// Gmail changes at most this many messages in one batch call.
+pub const MAX_BATCH_MODIFY: u64 = 1000
+
+/// Changes labels on up to `MAX_BATCH_MODIFY` messages; ids beyond that are left out.
+pub fn batch_modify_labels(token: str, message_ids: Vec<str>, add: Vec<str>, remove: Vec<str>) needs { http.Client } fails { mcpg.Failure } {
+    let ids: Vec<str> = []
+    for id in message_ids {
+        if ids.len() < MAX_BATCH_MODIFY { ids.push(id.clone()) }
+    }
+    let body = mcpg.j.obj([("ids", mcpg.j.strs(ids)), ("addLabelIds", mcpg.j.strs(add)), ("removeLabelIds", mcpg.j.strs(remove))])
+    let _ = mcpg.api.with_json(http.Method.Post, token, url("/messages/batchModify"), [], body)?
+}
+
+/// Creates a label from a ready request body.
+pub fn create_label(token: str, body: std.json.Value) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    label_of(mcpg.api.with_json(http.Method.Post, token, url("/labels"), [], body)?)
+}
+
+pub fn update_label(token: str, label_id: str, body: std.json.Value) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    label_of(mcpg.api.with_json(http.Method.Patch, token, url("/labels/${mcpg.api.segment(label_id)}"), [], body)?)
+}
+
+pub fn delete_label(token: str, label_id: str) needs { http.Client } fails { mcpg.Failure } {
+    delete(token, "/labels/${mcpg.api.segment(label_id)}")?
+}
+
+priv fn post_empty(token: str, path: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    mcpg.api.json(mcpg.api.Request { method: http.Method.Post, url: url(path), token: token.clone() })?
+}
+
+pub fn trash(token: str, message_id: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    message_of(post_empty(token, "/messages/${mcpg.api.segment(message_id)}/trash")?)
+}
+
+pub fn untrash(token: str, message_id: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    message_of(post_empty(token, "/messages/${mcpg.api.segment(message_id)}/untrash")?)
+}
+
+/// One attachment of a message. `size` is the JSON number Google reported.
+pub struct AttachmentInfo {
+    pub attachment_id: str
+    pub filename: str
+    pub mime_type: str
+    pub size: std.json.Value
+}
+
+pub fn AttachmentInfo.to_value(a: AttachmentInfo) -> std.json.Value {
+    mcpg.j.obj([
+        ("attachmentId", mcpg.j.s(a.attachment_id)),
+        ("filename", mcpg.j.s(a.filename)),
+        ("mimeType", mcpg.j.s(a.mime_type)),
+        ("size", a.size.clone()),
+    ])
+}
+
+priv fn attachment_in(part: std.json.Value, fallback_name: bool) -> Option<AttachmentInfo> {
+    let .Some(body) = mcpg.j.get(part, "body") else { return .None }
+    let .Some(attachment_id) = mcpg.j.filled(body, "attachmentId") else { return .None }
+    .Some(AttachmentInfo {
+        attachment_id,
+        filename: if fallback_name { "attachment" } else { mcpg.j.filled(part, "filename") ?? "attachment" },
+        mime_type: mcpg.j.filled(part, "mimeType") ?? "application/octet-stream",
+        size: mcpg.j.present(body, "size") ?? mcpg.j.u(0),
+    })
+}
+
+priv fn collect_attachments(parts: std.json.Value, mut found: Vec<AttachmentInfo>) {
+    for part in mcpg.j.items(parts) {
+        if attachment_in(part, false) is .Some(info) { found.push(info) }
+        if mcpg.j.get(part, "parts") is .Some(inner) { collect_attachments(inner, mut found) }
+    }
+}
+
+/// Every attachment in a message from `message_of`: nested parts first, in order, then the
+/// message body itself when it is an attachment.
+pub fn attachments_of(message: std.json.Value) -> Vec<AttachmentInfo> {
+    let found: Vec<AttachmentInfo> = []
+    let .Some(payload) = mcpg.j.get(message, "payload") else { return found }
+    if mcpg.j.get(payload, "parts") is .Some(parts) { collect_attachments(parts, mut found) }
+    if attachment_in(payload, true) is .Some(info) { found.push(info) }
+    found
+}
+
+pub fn list_attachments(token: str, message_id: str) -> Vec<AttachmentInfo> needs { http.Client } fails { mcpg.Failure } {
+    attachments_of(get_message(token, message_id, "full", [])?)
+}
+
+/// The bytes of an attachment. Gmail's attachment ids change on every message read, so
+/// `attachment_id` must come from a `list_attachments` call made just before.
+pub fn attachment_bytes(token: str, message_id: str, attachment_id: str) -> Vec<u8> needs { http.Client } fails { mcpg.Failure } {
+    let data = mcpg.api.get(token, url("/messages/${mcpg.api.segment(message_id)}/attachments/${mcpg.api.segment(attachment_id)}"), [])?
+    let .Some(encoded) = mcpg.j.filled(data, "data") else { fail mcpg.Failure { message: "Attachment data is empty" } }
+    mcpg.files.base64_decode(encoded) ?? []
+}
+
+priv fn filter_of(f: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", mcpg.j.s(mcpg.j.text(f, "id")))
+    if mcpg.j.truthy(f, "criteria") is .Some(c) {
+        let criteria = std.json.object()
+        mcpg.j.copy_filled(mut criteria, c, "from")
+        mcpg.j.copy_filled(mut criteria, c, "to")
+        mcpg.j.copy_filled(mut criteria, c, "subject")
+        mcpg.j.copy_filled(mut criteria, c, "query")
+        mcpg.j.copy_filled(mut criteria, c, "negatedQuery")
+        mcpg.j.copy_present(mut criteria, c, "hasAttachment")
+        mcpg.j.copy_present(mut criteria, c, "excludeChats")
+        mcpg.j.copy_present(mut criteria, c, "size")
+        mcpg.j.copy_filled(mut criteria, c, "sizeComparison")
+        o.push("criteria", criteria.finish())
+    }
+    if mcpg.j.truthy(f, "action") is .Some(a) {
+        let action = std.json.object()
+        mcpg.j.copy_present(mut action, a, "addLabelIds")
+        mcpg.j.copy_present(mut action, a, "removeLabelIds")
+        mcpg.j.copy_filled(mut action, a, "forward")
+        o.push("action", action.finish())
+    }
+    o.finish()
+}
+
+pub fn list_filters(token: str) -> Vec<std.json.Value> needs { http.Client } fails { mcpg.Failure } {
+    let data = mcpg.api.get(token, url("/settings/filters"), [])?
+    let out: Vec<std.json.Value> = []
+    if mcpg.j.present(data, "filter") is .Some(list) {
+        for f in mcpg.j.items(list) { out.push(filter_of(f)) }
+    }
+    out
+}
+
+pub fn create_filter(token: str, criteria: std.json.Value, action: std.json.Value) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let body = mcpg.j.obj([
+        ("criteria", mcpg.j.pick(criteria, ["from", "to", "subject", "query", "negatedQuery", "hasAttachment", "excludeChats", "size", "sizeComparison"])),
+        ("action", mcpg.j.pick(action, ["addLabelIds", "removeLabelIds", "forward"])),
+    ])
+    filter_of(mcpg.api.with_json(http.Method.Post, token, url("/settings/filters"), [], body)?)
+}
+
+pub fn delete_filter(token: str, filter_id: str) needs { http.Client } fails { mcpg.Failure } {
+    delete(token, "/settings/filters/${mcpg.api.segment(filter_id)}")?
+}
+
+/// The whole number at the start of `s`, as JavaScript's `parseInt(s, 10)` reads it;
+/// `null` when there is none.
+pub fn leading_int(s: str) -> std.json.Value {
+    let trimmed = s.trim()
+    let end: u64 = 0
+    if trimmed.len() > 0 && (trimmed.byte(0) == '-' || trimmed.byte(0) == '+') { end = 1 }
+    let digits_from = end
+    while end < trimmed.len() && trimmed.byte(end) >= '0' && trimmed.byte(end) <= '9' { end += 1 }
+    if end == digits_from { return mcpg.j.null() }
+    let from: u64 = if trimmed.byte(0) == '+' { 1 } else { 0 }
+    let parsed: Option<i64> = try std.num.parse_i64(trimmed[from..end])
+    match parsed {
+        .Some(n) => mcpg.j.i(n),
+        .None => mcpg.j.null(),
+    }
+}
+
+priv fn vacation_of(v: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("enableAutoReply", mcpg.j.present(v, "enableAutoReply") ?? mcpg.j.b(false))
+    mcpg.j.copy_filled(mut o, v, "responseSubject")
+    mcpg.j.copy_filled(mut o, v, "responseBodyPlainText")
+    mcpg.j.copy_filled(mut o, v, "responseBodyHtml")
+    mcpg.j.copy_present(mut o, v, "restrictToContacts")
+    mcpg.j.copy_present(mut o, v, "restrictToDomain")
+    if mcpg.j.filled(v, "startTime") is .Some(start) { o.push("startTime", leading_int(start)) }
+    if mcpg.j.filled(v, "endTime") is .Some(end) { o.push("endTime", leading_int(end)) }
+    o.finish()
+}
+
+pub fn get_vacation(token: str) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    vacation_of(mcpg.api.get(token, url("/settings/vacation"), [])?)
+}
+
+/// Writes the vacation settings named in `settings`. Gmail takes the start and end times
+/// as text, so those two numbers are sent as strings.
+pub fn set_vacation(token: str, settings: std.json.Value) -> std.json.Value needs { http.Client } fails { mcpg.Failure } {
+    let body = std.json.object()
+    body.push("enableAutoReply", mcpg.j.get(settings, "enableAutoReply") ?? mcpg.j.b(false))
+    for key in ["responseSubject", "responseBodyPlainText", "responseBodyHtml", "restrictToContacts", "restrictToDomain"] {
+        if mcpg.j.get(settings, key) is .Some(value) { body.push(key, value) }
+    }
+    for key in ["startTime", "endTime"] {
+        if mcpg.j.get(settings, key) is .Some(value) { body.push(key, mcpg.j.s(mcpg.j.compact(value))) }
+    }
+    vacation_of(mcpg.api.with_json(http.Method.Put, token, url("/settings/vacation"), [], body.finish())?)
+}

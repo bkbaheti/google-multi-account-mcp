@@ -1,0 +1,367 @@
+/// The OAuth authorization-code flow with PKCE over a loopback redirect (RFC 8252, RFC 7636).
+///
+/// `start` binds a listener on an OS-assigned loopback port and returns the URL the user
+/// opens. The server's event loop calls `on_readable` when the browser comes back, and the
+/// `google_check_pending_auth` tool reads the session's status.
+namespace mcpg.oauth
+
+/// RFC 8252 section 8.3: the literal loopback IP, never "localhost", whose resolution a local
+/// attacker can redirect.
+priv const REDIRECT_HOST: str = "127.0.0.1"
+priv const CALLBACK_PATH: str = "/callback"
+priv const AUTH_URL: str = "https://accounts.google.com/o/oauth2/v2/auth"
+priv const USERINFO_URL: str = "https://www.googleapis.com/oauth2/v2/userinfo"
+
+/// A pending session fails after five minutes and is forgotten after ten.
+pub const SESSION_TIMEOUT_MS: u64 = 300_000
+pub const SESSION_MAX_AGE_MS: u64 = 600_000
+
+@derive(Eq, Show, Copy)
+pub enum Status {
+    Pending
+    Completed
+    Failed
+}
+
+/// What a finished authorization produced.
+@derive(Eq, Show)
+pub struct Outcome {
+    pub account_id: str
+    pub email: str
+    pub scopes: Vec<str>
+}
+
+/// One authorization in progress. The PKCE verifier stays in this struct and is never put in
+/// a tool reply: it is the one secret that makes an intercepted code useless.
+pub struct Session {
+    pub id: str
+    pub auth_url: str
+    pub scopes: Vec<str>
+    pub state: str
+    pub status: Status = Status.Pending
+    pub outcome: Option<Outcome> = .None
+    pub error: str = ""
+    pub created_at: u64 = 0
+    /// Set for a reauth: the callback reuses this account ID and checks the email matches.
+    pub existing_account_id: Option<str> = .None
+    pub existing_email: Option<str> = .None
+    pub redirect_uri: str = ""
+    priv verifier: str = ""
+    /// The raw listening socket, or -1 once it is closed.
+    pub listener: i32 = -1
+}
+
+/// A session with its secrets set. Everything else can be assigned afterwards.
+pub fn Session.with(id: str, state: str, scopes: Vec<str>, verifier: str, redirect_uri: str) -> Session {
+    Session { id: id.clone(), auth_url: "", scopes: scopes.clone(), state: state.clone(), redirect_uri: redirect_uri.clone(), verifier: verifier.clone() }
+}
+
+pub struct Flow {
+    pub sessions: Vec<Session> = []
+}
+
+pub fn redirect_uri_for(port: u16) -> str { "http://$REDIRECT_HOST:$port$CALLBACK_PATH" }
+
+/// A PKCE code verifier from 32 random bytes: 43 base64url characters, the minimum RFC 7636
+/// section 4.1 allows.
+pub fn code_verifier(random: [u8]) -> str { mcpg.files.base64url(random) }
+
+/// The S256 challenge for a verifier (RFC 7636 section 4.2). The challenge travels on the
+/// authorization URL, which passes through the browser and logs, so the verifier never does.
+pub fn code_challenge(verifier: str) -> str { mcpg.files.base64url(std.crypto.sha256(verifier)) }
+
+/// A version 4 UUID from 16 random bytes.
+pub fn uuid_from(random: [u8]) -> str {
+    let b: Vec<u8> = []
+    for n in 0..16 { b.push(if n < random.len() { random[n] } else { 0 }) }
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let hex = std.enc.hex_str(b)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+/// The Google authorization URL. The parameters that must survive a truncated URL
+/// (response type, client, redirect, state and the PKCE pair) come before the scopes.
+pub fn auth_url(client_id: str, redirect_uri: str, state: str, challenge: str, scopes: Vec<str>, login_hint: Option<str>) -> str {
+    let pairs: Vec<(str, str)> = [
+        ("response_type", "code"),
+        ("client_id", client_id.clone()),
+        ("redirect_uri", redirect_uri.clone()),
+        ("state", state.clone()),
+        ("code_challenge", challenge.clone()),
+        ("code_challenge_method", "S256"),
+        ("access_type", "offline"),
+        ("prompt", "consent"),
+        ("scope", std.text.join(scopes, " ")),
+    ]
+    if login_hint is .Some(email) { pairs.push(("login_hint", email.clone())) }
+    let query = ""
+    for pair in pairs {
+        if query != "" { query.push("&") }
+        std.url.encode_form(mut query, pair.0)
+        query.push("=")
+        std.url.encode_form(mut query, pair.1)
+    }
+    "$AUTH_URL?$query"
+}
+
+/// The scopes Google granted, from the token response's `scope` field. With granular
+/// consent a user can uncheck a scope and still finish, so the requested list is only the
+/// fallback for a response that omits the field (RFC 6749 section 5.1 allows that).
+pub fn granted_scopes(token_response: std.json.Value, requested: Vec<str>) -> Vec<str> {
+    let scope = mcpg.j.get_str(token_response, "scope") ?? ""
+    if scope == "" { return requested.clone() }
+    let out: Vec<str> = []
+    for part in scope.split(" ") {
+        if part != "" { out.push(part.clone()) }
+    }
+    out
+}
+
+/// What the browser sent to the loopback listener.
+@derive(Eq, Show)
+pub struct Callback {
+    pub path: str
+    pub code: Option<str> = .None
+    pub state: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+priv fn param(query: str, key: str) -> Option<str> {
+    try { .Some(std.url.query_param(query, key)?) } catch { _ => .None }
+}
+
+/// Reads the path and the `code`, `state` and `error` parameters from an HTTP request head.
+pub fn parse_callback(request: str) -> Callback {
+    let first = request.lines().get_cloned(0) ?? ""
+    let parts = first.split(" ")
+    let target = parts.get_cloned(1) ?? ""
+    let pieces = target.split("?")
+    let path = pieces.get_cloned(0) ?? ""
+    let query = if pieces.len() > 1 { target[(path.len() + 1)..].clone() } else { "" }
+    Callback { path, code: param(query, "code"), state: param(query, "state"), error: param(query, "error") }
+}
+
+/// A complete HTTP response that closes the connection.
+pub fn http_response(status: u64, reason: str, content_type: str, body: str) -> str {
+    "HTTP/1.1 $status $reason\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn success_page(email: str) -> str {
+    "<!DOCTYPE html>\n<html>\n<head><title>Authorization Successful</title></head>\n<body style=\"font-family: system-ui; text-align: center; padding: 50px;\">\n  <h1>Authorization Successful</h1>\n  <p>Account $email has been connected.</p>\n  <p>You can close this window and return to Claude.</p>\n</body>\n</html>\n"
+}
+
+priv fn plain(status: u64, reason: str, body: str) -> str { http_response(status, reason, "text/plain", body) }
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { mcpg.Failure } {
+    try { std.sys.Random.bytes(n)? } catch { std.os.Errno { .. } => fail mcpg.Failure { message: "Could not read random bytes" } }
+}
+
+/// Exchanges the authorization code, checks who authorized, and stores the tokens.
+/// The verifier proves this process started the flow.
+priv fn redeem(session: Session, code: str) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } fails { mcpg.Failure } {
+    let client = mcpg.config.oauth_client()?
+    let tokens = mcpg.api.form(mcpg.auth.TOKEN_URL, [
+        ("code", code.clone()),
+        ("client_id", client.client_id.clone()),
+        ("client_secret", client.client_secret.clone()),
+        ("redirect_uri", session.redirect_uri.clone()),
+        ("grant_type", "authorization_code"),
+        ("code_verifier", session.verifier.clone()),
+    ])?
+    let refresh_token = mcpg.j.get_str(tokens, "refresh_token") ?? ""
+    if refresh_token == "" { fail mcpg.Failure { message: "No refresh token received. Please revoke app access and try again." } }
+    let access_token = mcpg.j.get_str(tokens, "access_token") ?? ""
+
+    let user = mcpg.api.get(access_token, USERINFO_URL, [])?
+    let email = mcpg.j.get_str(user, "email") ?? ""
+    if email == "" { fail mcpg.Failure { message: "Could not retrieve user email" } }
+    if session.existing_email is .Some(expected) {
+        if expected != email {
+            fail mcpg.Failure { message: "Reauth email mismatch: expected $expected, got $email. Pick the correct Google account in the consent screen." }
+        }
+    }
+    let account_id = match session.existing_account_id {
+        .Some(id) => id.clone(),
+        .None => uuid_from(random_bytes(16)?),
+    }
+    let scopes = granted_scopes(tokens, session.scopes)
+    mcpg.Tokens.save(account_id, mcpg.TokenData { access_token, refresh_token, expires_at: mcpg.auth.expiry_of(tokens), scopes: scopes.clone() })?
+    Outcome { account_id, email, scopes }
+}
+
+/// Handles one request to a session's callback listener and returns the HTTP response.
+/// Anything but a request for another path settles the session.
+pub fn handle(mut session: Session, request: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } {
+    let callback = parse_callback(request)
+    if callback.path != CALLBACK_PATH { return plain(404, "Not Found", "Not found") }
+    let reason = callback.error.clone() ?? ""
+    if reason != "" {
+        session.status = Status.Failed
+        session.error = "Authorization failed: $reason"
+        return plain(400, "Bad Request", session.error)
+    }
+    if callback.state != .Some(session.state.clone()) {
+        session.status = Status.Failed
+        session.error = "Invalid state parameter - possible CSRF attack"
+        return plain(400, "Bad Request", "Invalid state parameter")
+    }
+    let .Some(code) = callback.code else {
+        session.status = Status.Failed
+        session.error = "No authorization code received"
+        return plain(400, "Bad Request", session.error)
+    }
+    match try redeem(session, code) {
+        .Ok(outcome) => {
+            session.status = Status.Completed
+            let page = success_page(outcome.email)
+            session.outcome = .Some(outcome)
+            http_response(200, "OK", "text/html", page)
+        },
+        .Err(failure) => {
+            session.status = Status.Failed
+            session.error = failure.message.clone()
+            plain(500, "Internal Server Error", "Authorization failed: ${failure.message}")
+        },
+    }
+}
+
+priv fn close_listener(mut session: Session) needs { std.sys.Net } {
+    if session.listener >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(session.listener))
+        session.listener = -1
+    }
+}
+
+priv fn listen_failure(e: std.sys.IoError) -> mcpg.Failure { mcpg.Failure { message: "Failed to start local server: $e" } }
+
+/// Binds a non-blocking listener on an OS-assigned loopback port (RFC 8252 section 7.3: a
+/// fixed port lets a local process squat on it and receive the code).
+priv fn bind_loopback() -> (i32, u16) needs { std.sys.Net } fails { mcpg.Failure } {
+    let address = try { std.sys.SocketAddr.parse_ip(REDIRECT_HOST, 0)? } catch { std.Malformed { .. } => fail mcpg.Failure { message: "Failed to start local server" } }
+    let listener = try { std.sys.Net.listen(address, std.sys.ListenOptions {})? } catch { e => fail listen_failure(e) }
+    let ready: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Net.local_port(listener)?
+    }
+    let raw = std.os.into_raw(move listener)
+    match ready {
+        .Ok(port) => (raw, port),
+        .Err(e) => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            fail listen_failure(e)
+        },
+    }
+}
+
+/// Starts an authorization and returns its session. `existing` makes it a reauth of that
+/// account. The URL is also written to stderr as a backup.
+pub fn start(mut flow: Flow, scopes: Vec<str>, existing: Option<mcpg.Account>) -> Session needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { mcpg.Failure } {
+    forget_old(mut flow)
+    let client = mcpg.config.oauth_client()?
+    let state = std.enc.hex_str(random_bytes(16)?)
+    let id = uuid_from(random_bytes(16)?)
+    let verifier = code_verifier(random_bytes(32)?)
+    let bound = bind_loopback()?
+    let redirect_uri = redirect_uri_for(bound.1)
+    let login_hint: Option<str> = match existing {
+        .Some(account) => .Some(account.email.clone()),
+        .None => .None,
+    }
+    let session = Session {
+        id,
+        auth_url: auth_url(client.client_id, redirect_uri, state, code_challenge(verifier), scopes, login_hint),
+        scopes: scopes.clone(),
+        state,
+        created_at: mcpg.auth.now_ms(),
+        redirect_uri,
+        verifier,
+        listener: bound.0,
+    }
+    if existing is .Some(account) {
+        session.existing_account_id = .Some(account.id.clone())
+        session.existing_email = .Some(account.email.clone())
+    }
+    std.sys.Stdio.eprintln("\n[mcp-google] Auth URL: ${session.auth_url}")
+    flow.sessions.push(session.clone())
+    session
+}
+
+/// Drops sessions older than ten minutes, closing any listener still open.
+priv fn forget_old(mut flow: Flow) needs { std.sys.Clock, std.sys.Net } {
+    let now = mcpg.auth.now_ms()
+    let kept: Vec<Session> = []
+    for s in mut flow.sessions {
+        if now > s.created_at + SESSION_MAX_AGE_MS { close_listener(mut s) } else { kept.push(s.clone()) }
+    }
+    flow.sessions = kept
+}
+
+/// Fails pending sessions that have waited more than five minutes.
+pub fn expire(mut flow: Flow) needs { std.sys.Clock, std.sys.Net } {
+    let now = mcpg.auth.now_ms()
+    for s in mut flow.sessions {
+        if s.status == Status.Pending && now > s.created_at + SESSION_TIMEOUT_MS {
+            s.status = Status.Failed
+            s.error = "Authorization timed out after 5 minutes"
+            close_listener(mut s)
+        }
+    }
+}
+
+/// The open listening sockets, for the event loop to watch.
+pub fn listeners(flow: Flow) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for s in flow.sessions {
+        if s.listener >= 0 { out.push(s.listener) }
+    }
+    out
+}
+
+pub fn find(flow: Flow, session_id: str) -> Option<Session> {
+    for s in flow.sessions {
+        if s.id == session_id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// How long a browser has to send its request once it has connected.
+priv const REQUEST_WAIT_NS: u64 = 2_000_000_000
+
+/// Reads an HTTP request head from `client`, up to 16 KiB. The socket does not block: the
+/// server has one thread, and a connection that sends nothing must not stall every tool.
+priv fn read_head(client: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let started = std.sys.Clock.now()
+    loop {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(client, mut rx, 4096)
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        if rx.len() >= 16_384 || text.contains("\r\n\r\n") { break text }
+        match got {
+            .Ok(n) => if n == 0 { break text },
+            .Err(e) => if !(e.kind is .WouldBlock) { break text },
+        }
+        if std.sys.Clock.now() - started > REQUEST_WAIT_NS { break text }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Accepts the connection waiting on `listener` and answers it. The listener closes once
+/// the session is settled.
+pub fn on_readable(mut flow: Flow, listener: i32) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, mcpg.Tokens, http.Client } {
+    let l = std.os.from_raw(listener)
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move l)
+    let .Some(client) = accepted else { return }
+    let request = read_head(client)
+    let _: Option<()> = try std.sys.Net.set_nonblocking(client, false)
+    let response = plain(503, "Service Unavailable", "Callback server not ready")
+    for s in mut flow.sessions {
+        if s.listener == listener {
+            response = handle(mut s, request)
+            if s.status != Status.Pending { close_listener(mut s) }
+        }
+    }
+    let _: Option<()> = try std.sys.Net.send(client, response)
+    std.sys.Net.close_quiet(move client)
+}

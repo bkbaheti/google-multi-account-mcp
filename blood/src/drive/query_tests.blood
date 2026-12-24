@@ -1,0 +1,39 @@
+namespace mcpg.drive
+
+test "type shorthand becomes a mimeType test" {
+    assert normalize_query("type:document") == "mimeType='application/vnd.google-apps.document'"
+    assert normalize_query("type:spreadsheet") == "mimeType='application/vnd.google-apps.spreadsheet'"
+    assert normalize_query("type:pdf") == "mimeType='application/pdf'"
+    assert normalize_query("type:folder") == "mimeType='application/vnd.google-apps.folder'"
+}
+
+test "media families use contains" {
+    assert normalize_query("type:image") == "mimeType contains 'image/'"
+    assert normalize_query("type:video") == "mimeType contains 'video/'"
+    assert normalize_query("type:audio") == "mimeType contains 'audio/'"
+}
+
+test "type shorthand ignores case and leaves unknown types alone" {
+    assert normalize_query("type:Document") == "mimeType='application/vnd.google-apps.document'"
+    assert normalize_query("TYPE:PDF") == "mimeType='application/pdf'"
+    assert normalize_query("type:hologram") == "type:hologram"
+    assert normalize_query("type:") == "type:"
+}
+
+test "content shorthand becomes a fullText test" {
+    assert normalize_query("content:budget") == "fullText contains 'budget'"
+    assert normalize_query("CONTENT:report") == "fullText contains 'report'"
+    assert normalize_query("content:Q4-2025") == "fullText contains 'Q4-2025'"
+    assert normalize_query("content:früh") == "fullText contains 'früh'"
+}
+
+test "both shorthands work in one query" {
+    assert normalize_query("type:document content:budget") == "mimeType='application/vnd.google-apps.document' fullText contains 'budget'"
+    assert normalize_query("name contains 'plan' and type:pdf and trashed = false") == "name contains 'plan' and mimeType='application/pdf' and trashed = false"
+}
+
+test "raw Drive queries pass through unchanged" {
+    assert normalize_query("name contains 'report' and trashed = false") == "name contains 'report' and trashed = false"
+    assert normalize_query("fullText contains 'quarterly'") == "fullText contains 'quarterly'"
+    assert normalize_query("") == ""
+}

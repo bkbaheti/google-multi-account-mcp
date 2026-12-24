@@ -1,0 +1,112 @@
+namespace mcpg.gmail
+
+test "filters are listed with their criteria and actions, and counted" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/settings/filters", 200, r#"{"filter":[{"id":"ANe1BmjQ7","criteria":{"from":"billing@northwind.example","hasAttachment":true,"excludeChats":false,"size":1048576,"sizeComparison":"larger","subject":""},"action":{"addLabelIds":["Label_9"],"removeLabelIds":["INBOX"],"forward":"accounts@example.org"}},{"id":"ANe1BmjQ8"}]}"#)
+        let reply = run_tool("gmail_list_filters", r#"{"accountId":"work"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"filters":[{"id":"ANe1BmjQ7","criteria":{"from":"billing@northwind.example","hasAttachment":true,"excludeChats":false,"size":1048576,"sizeComparison":"larger"},"action":{"addLabelIds":["Label_9"],"removeLabelIds":["INBOX"],"forward":"accounts@example.org"}},{"id":"ANe1BmjQ8"}],"count":2}"#
+        assert http.ClientStubCtrl.requests()[0].url == "$API/settings/filters"
+    }
+}
+
+test "no filters gives an empty list" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/settings/filters", 200, r#"{"filter":null}"#)
+        assert run_tool("gmail_list_filters", r#"{"accountId":"work"}"#)?.text == "{\n  \"filters\": [],\n  \"count\": 0\n}"
+    }
+}
+
+test "creating a filter needs confirm: true" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let reply = run_tool("gmail_create_filter", r#"{"accountId":"work","criteria":{"from":"billing@northwind.example"},"action":{"addLabelIds":["Label_9"]},"confirm":false}"#)?
+        assert reply.is_error
+        assert reply.text == "{\n  \"code\": \"CONFIRMATION_REQUIRED\",\n  \"message\": \"Confirmation required. Set confirm: true to create this filter.\",\n  \"details\": {\n    \"operation\": \"create this filter\",\n    \"hint\": \"Filters automatically process all matching incoming messages. Set confirm: true to proceed.\"\n  }\n}"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a confirmed filter posts the criteria and action fields that were given" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_post("$PATH/settings/filters", 200, r#"{"id":"ANe1BmjQ9","criteria":{"from":"billing@northwind.example","size":1048576,"sizeComparison":"larger"},"action":{"addLabelIds":["Label_9"]}}"#)
+        let reply = run_tool("gmail_create_filter", r#"{"accountId":"work","criteria":{"sizeComparison":"larger","size":1048576,"from":"billing@northwind.example","hasAttachment":true,"excludeChats":false,"negatedQuery":"unsubscribe","query":"invoice","to":"priya.nair@example.org","subject":"Invoice","ignored":1},"action":{"forward":"accounts@example.org","removeLabelIds":["INBOX"],"addLabelIds":["Label_9"]},"confirm":true}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"success":true,"message":"Filter created successfully","filter":{"id":"ANe1BmjQ9","criteria":{"from":"billing@northwind.example","size":1048576,"sizeComparison":"larger"},"action":{"addLabelIds":["Label_9"]}}}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == http.Method.Post && sent[0].url == "$API/settings/filters"
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"criteria":{"from":"billing@northwind.example","to":"priya.nair@example.org","subject":"Invoice","query":"invoice","negatedQuery":"unsubscribe","hasAttachment":true,"excludeChats":false,"size":1048576,"sizeComparison":"larger"},"action":{"addLabelIds":["Label_9"],"removeLabelIds":["INBOX"],"forward":"accounts@example.org"}}"#
+    }
+}
+
+test "deleting a filter needs confirm: true, then deletes by id" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_delete("$PATH/settings/filters/ANe1BmjQ7", 204, "")
+        let refused = run_tool("gmail_delete_filter", r#"{"accountId":"work","filterId":"ANe1BmjQ7","confirm":false}"#)?
+        assert refused.is_error
+        assert mcpg.testkit.compact(refused) == r#"{"code":"CONFIRMATION_REQUIRED","message":"Confirmation required. Set confirm: true to delete this filter.","details":{"operation":"delete this filter","hint":"Filter deletion is permanent. Set confirm: true to proceed."}}"#
+        assert http.ClientStubCtrl.request_count() == 0
+        let done = run_tool("gmail_delete_filter", r#"{"accountId":"work","filterId":"ANe1BmjQ7","confirm":true}"#)?
+        assert done.text == "{\n  \"success\": true,\n  \"message\": \"Filter deleted successfully\",\n  \"deletedFilterId\": \"ANe1BmjQ7\"\n}"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == http.Method.Delete && sent[0].url == "$API/settings/filters/ANe1BmjQ7"
+    }
+}
+
+test "vacation settings read back with times as numbers; a disabled responder shows only the flag" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/settings/vacation", 200, r#"{"enableAutoReply":true,"responseSubject":"Out until Monday","responseBodyPlainText":"Back on the 17th.","responseBodyHtml":"","restrictToContacts":false,"restrictToDomain":true,"startTime":"1718409600000","endTime":"1718668800000"}"#)
+        let reply = run_tool("gmail_get_vacation", r#"{"accountId":"work"}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"vacation":{"enableAutoReply":true,"responseSubject":"Out until Monday","responseBodyPlainText":"Back on the 17th.","restrictToContacts":false,"restrictToDomain":true,"startTime":1718409600000,"endTime":1718668800000}}"#
+        assert http.ClientStubCtrl.requests()[0].url == "$API/settings/vacation"
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_get("$PATH/settings/vacation", 200, "{}")
+        assert run_tool("gmail_get_vacation", r#"{"accountId":"work"}"#)?.text == "{\n  \"vacation\": {\n    \"enableAutoReply\": false\n  }\n}"
+    }
+}
+
+test "the leading whole number of a string is read as parseInt reads it" {
+    assert mcpg.gmail.client.leading_int("1718409600000") == mcpg.j.i(1718409600000)
+    assert mcpg.gmail.client.leading_int(" 42abc") == mcpg.j.i(42)
+    assert mcpg.gmail.client.leading_int("-7") == mcpg.j.i(-7)
+    assert mcpg.gmail.client.leading_int("+7") == mcpg.j.i(7)
+    assert mcpg.gmail.client.leading_int("soon").is_null()
+    assert mcpg.gmail.client.leading_int("-").is_null()
+}
+
+test "enabling the vacation responder needs confirm: true" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        let reply = run_tool("gmail_set_vacation", r#"{"accountId":"work","enableAutoReply":true,"responseSubject":"Out until Monday"}"#)?
+        assert reply.is_error
+        assert mcpg.testkit.compact(reply) == r#"{"code":"CONFIRMATION_REQUIRED","message":"Confirmation required. Set confirm: true to enable vacation responder.","details":{"operation":"enable vacation responder","hint":"This will automatically reply to incoming emails. Set confirm: true to proceed."}}"#
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a confirmed vacation responder is written with its times as strings" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_put("$PATH/settings/vacation", 200, r#"{"enableAutoReply":true,"responseSubject":"Out until Monday","startTime":"1718409600000","endTime":"1718668800000"}"#)
+        let reply = run_tool("gmail_set_vacation", r#"{"accountId":"work","enableAutoReply":true,"endTime":1718668800000,"startTime":1718409600000,"restrictToDomain":false,"restrictToContacts":true,"responseBodyHtml":"<p>Back on the 17th.</p>","responseBodyPlainText":"Back on the 17th.","responseSubject":"Out until Monday","confirm":true}"#)?
+        assert mcpg.testkit.compact(reply) == r#"{"success":true,"message":"Vacation responder enabled","vacation":{"enableAutoReply":true,"responseSubject":"Out until Monday","startTime":1718409600000,"endTime":1718668800000}}"#
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == http.Method.Put && sent[0].url == "$API/settings/vacation"
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"enableAutoReply":true,"responseSubject":"Out until Monday","responseBodyPlainText":"Back on the 17th.","responseBodyHtml":"<p>Back on the 17th.</p>","restrictToContacts":true,"restrictToDomain":false,"startTime":"1718409600000","endTime":"1718668800000"}"#
+    }
+}
+
+test "disabling the vacation responder needs no confirmation" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        setup()?
+        http.ClientStubCtrl.on_put("$PATH/settings/vacation", 200, r#"{"enableAutoReply":false}"#)
+        let reply = run_tool("gmail_set_vacation", r#"{"accountId":"work","enableAutoReply":false}"#)?
+        assert reply.text == "{\n  \"success\": true,\n  \"message\": \"Vacation responder disabled\",\n  \"vacation\": {\n    \"enableAutoReply\": false\n  }\n}"
+        assert mcpg.testkit.body_text(http.ClientStubCtrl.requests()[0]) == r#"{"enableAutoReply":false}"#
+    }
+}

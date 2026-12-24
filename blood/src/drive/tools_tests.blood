@@ -1,0 +1,591 @@
+namespace mcpg.drive
+
+priv const ROADMAP: str = r#"{"id":"1xQ7rT","name":"Q3 roadmap","mimeType":"application/vnd.google-apps.document","createdTime":"2026-03-02T09:15:00.000Z","parents":["0AFolderPlans"],"shared":true,"trashed":false}"#
+priv const ROADMAP_OUT: str = r#"{"id":"1xQ7rT","name":"Q3 roadmap","mimeType":"application/vnd.google-apps.document","createdTime":"2026-03-02T09:15:00.000Z","parents":["0AFolderPlans"],"shared":true,"trashed":false}"#
+priv const FIELDS: str = "id%2C%20name%2C%20mimeType%2C%20size%2C%20createdTime%2C%20modifiedTime%2C%20parents%2C%20webViewLink%2C%20owners%2C%20shared%2C%20trashed%2C%20driveId"
+priv const COVERAGE: str = r#"{"scope":"app-created-only","explanation":"Files this server created, plus files you explicitly opened with it. Cannot see anything else in your Drive — searches return an empty list rather than an error."}"#
+priv const WARNING: str = "Partial results, not a complete answer: Files this server created, plus files you explicitly opened with it. Cannot see anything else in your Drive — searches return an empty list rather than an error. This holds for every result below, whether the list is empty, short, or long - a file missing from it may still exist outside this reach. Do not report an empty or short result as \"no such file\" or \"that's everything\"; tell the user this view is partial, or retry with an account that also holds drive:read."
+
+/// Seeds one account named "work" holding `capabilities`.
+priv fn seed(capabilities: Vec<str>) needs { std.sys.Env, std.sys.Fs, mcpg.Tokens, std.sys.Env.TestControl } fails { mcpg.Failure } {
+    mcpg.testkit.use_memory_config()
+    mcpg.testkit.add_account("acct-priya", "priya.nair@example.org", .Some("work"), capabilities)?
+}
+
+priv fn tool(name: str, args: str) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } {
+    let parsed = mcpg.j.parse_or_null(args)
+    call(name, parsed) ?? mcpg.Reply { text: "not a Drive tool", is_error: true }
+}
+
+priv fn media_target(file_id: str) -> http.StubMatch { .Target("/drive/v3/files/$file_id?alt=media&supportsAllDrives=true") }
+
+test "names that are not Drive tools are not handled" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        assert call("gmail_search_messages", mcpg.j.obj([])) == .None
+        assert call("drive_teleport_file", mcpg.j.obj([])) == .None
+    }
+}
+
+test "every Drive tool has the gate Google's scopes call for" {
+    let read_only: Vec<str> = ["drive_list_shared_drives"]
+    let read_or_appfiles: Vec<str> = ["drive_search_files", "drive_list_files", "drive_get_file", "drive_get_file_content", "drive_get_full_file_content", "drive_get_comments", "drive_get_comment_replies", "drive_download_file"]
+    let appfiles: Vec<str> = ["drive_upload_file", "drive_create_folder", "drive_move_file", "drive_copy_file", "drive_rename_file", "drive_trash_file", "drive_share_file", "drive_update_permissions"]
+    for name in read_only { assert gate_for(name) == .Some(mcpg.caps.gate("drive:read")) }
+    for name in read_or_appfiles {
+        assert gate_for(name) == .Some(mcpg.caps.Gate { accept: ["drive:read", "drive:appfiles"], remedy: "drive:appfiles", escalation: .Some("drive:read") })
+    }
+    for name in appfiles { assert gate_for(name) == .Some(mcpg.caps.gate("drive:appfiles")) }
+    assert read_gate().is_valid()
+    let catalog = mcpg.catalog.drive()
+    assert catalog.len() == read_only.len() + read_or_appfiles.len() + appfiles.len()
+    for tool in catalog { assert gate_for(tool.name) is .Some(_) }
+}
+
+test "an unknown account is refused before any Google call" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        let reply = tool("drive_get_file", r#"{"accountId":"finance","fileId":"1xQ7rT"}"#)
+        assert reply.is_error
+        assert reply.text == mcpg.testkit.pretty(r#"{"code":"ACCOUNT_NOT_FOUND","message":"Account not found: finance","details":{"accountId":"finance"}}"#)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a mail-only account is offered drive:appfiles first and drive:read as the escalation" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["mail:read"])?
+        let reply = tool("drive_search_files", r#"{"accountId":"work","query":"type:pdf"}"#)
+        assert reply.is_error
+        let error = std.json.Value.parse(reply.text)?
+        assert mcpg.j.get_str(error, "code") == .Some("CAPABILITY_INSUFFICIENT")
+        assert mcpg.j.get_str(error, "message") == .Some("Account \"work\" is missing capability: drive:appfiles. Use google_reauth_account accountId=\"work\" capabilities=[\"mail:read\",\"drive:appfiles\"] to add it without losing existing access.\n\nIf the file was not created by this server and was not explicitly opened with it (for example, it was shared with the account by someone else), drive:appfiles alone will not be enough. Use google_reauth_account accountId=\"work\" capabilities=[\"mail:read\",\"drive:read\"] instead.")
+        assert mcpg.j.compact(mcpg.j.get(error, "details") ?? mcpg.j.null()) == r#"{"accountRef":"work","missing":["drive:appfiles"],"currentCapabilities":["mail:read"],"suggestedCapabilities":["mail:read","drive:appfiles"],"escalation":"drive:read","escalationCapabilities":["mail:read","drive:read"],"retryable":false,"reauthHelps":true,"requiresHumanApproval":true,"alternativeAccounts":[]}"#
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "listing Shared Drives needs drive:read itself, and write tools need drive:appfiles" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        mcpg.testkit.add_account("acct-arjun", "arjun.mehta@example.org", .Some("personal"), ["drive:read"])?
+        let drives = tool("drive_list_shared_drives", r#"{"accountId":"work"}"#)
+        assert drives.is_error
+        assert mcpg.j.get_str(std.json.Value.parse(drives.text)?, "message") == .Some("Account \"work\" is missing capability: drive:read. Use google_reauth_account accountId=\"work\" capabilities=[\"drive:appfiles\",\"drive:read\"] to add it without losing existing access.\n\nAlternatively, these already-connected account(s) already hold drive:read and could be used for this call directly, at no cost of a new consent screen: personal.")
+        let folder = tool("drive_create_folder", r#"{"accountId":"personal","name":"Invoices 2026"}"#)
+        assert folder.is_error && mcpg.testkit.code_of(folder) == "CAPABILITY_INSUFFICIENT"
+        assert folder.text.contains("is missing capability: drive:appfiles.")
+        assert !folder.text.contains("alone will not be enough")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "search sends the normalized query across every drive and prints the files" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files", 200, "{\"kind\":\"drive#fileList\",\"nextPageToken\":\"page-2\",\"files\":[$ROADMAP]}")
+        let reply = tool("drive_search_files", r#"{"accountId":"work","query":"type:document content:roadmap","maxResults":5,"pageToken":"page-1"}"#)
+        assert !reply.is_error
+        assert reply.text == mcpg.testkit.pretty("{\"files\":[$ROADMAP_OUT],\"nextPageToken\":\"page-2\"}")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].method == http.Method.Get
+        assert sent[0].url == "https://www.googleapis.com/drive/v3/files?q=mimeType%3D%27application%2Fvnd.google-apps.document%27%20fullText%20contains%20%27roadmap%27&fields=nextPageToken%2C%20files%28$FIELDS%29&pageSize=5&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives&pageToken=page-1"
+        assert sent[0].headers.get("authorization") == .Some("Bearer token-acct-priya")
+    }
+}
+
+test "search scoped to one Shared Drive switches corpora and passes the drive id" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files", 200, r#"{"files":[]}"#)
+        let reply = tool("drive_search_files", r#"{"accountId":"work","query":"name contains 'budget'","driveId":"0ASharedEng"}"#)
+        assert reply.text == mcpg.testkit.pretty(r#"{"files":[]}"#)
+        let url = http.ClientStubCtrl.requests()[0].url
+        assert url.contains("&pageSize=20&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=drive&driveId=0ASharedEng")
+        assert url.contains("q=name%20contains%20%27budget%27&")
+    }
+}
+
+test "listing a folder queries its children, and no folder means the My Drive root" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files", 200, "{\"files\":[$ROADMAP]}")
+        let root = tool("drive_list_files", r#"{"accountId":"work"}"#)
+        assert root.text == mcpg.testkit.pretty("{\"files\":[$ROADMAP_OUT]}")
+        let _ = tool("drive_list_files", r#"{"accountId":"work","folderId":"0ASharedEng","maxResults":3}"#)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url.contains("q=%27root%27%20in%20parents%20and%20trashed%20%3D%20false&")
+        assert sent[0].url.contains("&corpora=allDrives")
+        assert sent[1].url.contains("q=%270ASharedEng%27%20in%20parents%20and%20trashed%20%3D%20false&")
+        assert sent[1].url.contains("&pageSize=3&")
+    }
+}
+
+test "Shared Drives are listed with a default page size and converted" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/drives", 200, r#"{"nextPageToken":"more","drives":[{"id":"0ASharedEng","name":"Engineering","createdTime":"2025-06-01T08:00:00.000Z","kind":"drive#drive"},{"id":"0ASharedOps"}]}"#)
+        let reply = tool("drive_list_shared_drives", r#"{"accountId":"work"}"#)
+        assert reply.text == mcpg.testkit.pretty(r#"{"drives":[{"id":"0ASharedEng","name":"Engineering","createdTime":"2025-06-01T08:00:00.000Z"},{"id":"0ASharedOps","name":""}],"nextPageToken":"more"}"#)
+        let _ = tool("drive_list_shared_drives", r#"{"accountId":"work","pageSize":10,"pageToken":"more"}"#)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://www.googleapis.com/drive/v3/drives?pageSize=50&fields=nextPageToken%2C%20drives%28id%2C%20name%2C%20createdTime%29"
+        assert sent[1].url == "https://www.googleapis.com/drive/v3/drives?pageSize=10&fields=nextPageToken%2C%20drives%28id%2C%20name%2C%20createdTime%29&pageToken=more"
+    }
+}
+
+test "file metadata is fetched with the fields mask and Shared Drive support" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read", "drive:appfiles"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT", 200, ROADMAP)
+        let reply = tool("drive_get_file", r#"{"accountId":"priya.nair@example.org","fileId":"1xQ7rT"}"#)
+        assert !reply.is_error && reply.text == mcpg.testkit.pretty(ROADMAP_OUT)
+        assert http.ClientStubCtrl.requests()[0].url == "https://www.googleapis.com/drive/v3/files/1xQ7rT?fields=$FIELDS&supportsAllDrives=true"
+    }
+}
+
+test "an appfiles-only account gets a warning first on lists and a coverage block last" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files", 200, "{\"files\":[$ROADMAP]}")
+        let found = tool("drive_search_files", r#"{"accountId":"work","query":"roadmap"}"#)
+        assert !found.is_error
+        let expected = mcpg.j.obj([("warning", mcpg.j.s(WARNING)), ("files", std.json.Value.parse("[$ROADMAP_OUT]")?), ("coverage", std.json.Value.parse(COVERAGE)?)])
+        assert found.text == mcpg.j.pretty(expected)
+        assert found.text.starts_with("{\n  \"warning\": \"Partial results, not a complete answer:")
+        let listed = tool("drive_list_files", r#"{"accountId":"work"}"#)
+        assert listed.text == found.text
+    }
+}
+
+test "an empty result from an appfiles-only account is annotated too" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files", 200, r#"{"files":[]}"#)
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT/comments", 200, r#"{"comments":[]}"#)
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT/comments/AAAB7/replies", 200, r#"{"replies":[]}"#)
+        let empty = mcpg.j.pretty(mcpg.j.obj([("warning", mcpg.j.s(WARNING)), ("files", mcpg.j.arr([])), ("coverage", std.json.Value.parse(COVERAGE)?)]))
+        assert tool("drive_search_files", r#"{"accountId":"work","query":"type:pdf"}"#).text == empty
+        let comments = tool("drive_get_comments", r#"{"accountId":"work","fileId":"1xQ7rT"}"#)
+        assert mcpg.j.keys(std.json.Value.parse(comments.text)?) == ["warning", "comments", "coverage"]
+        let replies = tool("drive_get_comment_replies", r#"{"accountId":"work","fileId":"1xQ7rT","commentId":"AAAB7"}"#)
+        assert mcpg.j.keys(std.json.Value.parse(replies.text)?) == ["warning", "replies", "coverage"]
+    }
+}
+
+test "a single file from an appfiles-only account gets coverage but no warning" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT", 200, ROADMAP)
+        let reply = tool("drive_get_file", r#"{"accountId":"work","fileId":"1xQ7rT"}"#)
+        let value = std.json.Value.parse(reply.text)?
+        assert mcpg.j.keys(value) == ["id", "name", "mimeType", "createdTime", "parents", "shared", "trashed", "coverage"]
+        assert mcpg.j.compact(mcpg.j.get(value, "coverage") ?? mcpg.j.null()) == COVERAGE
+    }
+}
+
+test "accounts holding drive:read get no coverage block, with or without appfiles" {
+    assert mcpg.j.compact(with_coverage(mcpg.caps.scopes_for(["drive:read"]), mcpg.j.obj([("files", mcpg.j.arr([]))]), true)) == r#"{"files":[]}"#
+    assert mcpg.j.compact(with_coverage(mcpg.caps.scopes_for(["drive:read", "drive:appfiles"]), mcpg.j.obj([("files", mcpg.j.arr([]))]), true)) == r#"{"files":[]}"#
+    assert mcpg.j.compact(with_coverage(mcpg.caps.scopes_for(["mail:read"]), mcpg.j.obj([("id", mcpg.j.s("1xQ7rT"))]), false)) == r#"{"id":"1xQ7rT"}"#
+    assert mcpg.j.keys(with_coverage(mcpg.caps.scopes_for(["drive:appfiles"]), mcpg.j.obj([("id", mcpg.j.s("1xQ7rT"))]), false)) == ["id", "coverage"]
+    assert coverage_warning() == WARNING
+}
+
+test "a text preview is cut to maxChars and reports the full size" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on(http.Method.Get, media_target("1notes"), 200, "Standup notes: ship the früh build, then retro.")
+        http.ClientStubCtrl.on_get("/drive/v3/files/1notes", 200, r#"{"id":"1notes","name":"standup.txt","mimeType":"text/plain"}"#)
+        let cut = tool("drive_get_file_content", r#"{"accountId":"work","fileId":"1notes","maxChars":13}"#)
+        assert cut.text == mcpg.testkit.pretty(r#"{"content":"Standup notes","mimeType":"text/plain","fileName":"standup.txt","totalSize":47,"truncated":true,"encoding":"utf-8"}"#)
+        let whole = tool("drive_get_file_content", r#"{"accountId":"work","fileId":"1notes"}"#)
+        assert whole.text == mcpg.testkit.pretty(r#"{"content":"Standup notes: ship the früh build, then retro.","mimeType":"text/plain","fileName":"standup.txt","totalSize":47,"truncated":false,"encoding":"utf-8"}"#)
+        let full = tool("drive_get_full_file_content", r#"{"accountId":"work","fileId":"1notes"}"#)
+        assert full.text == whole.text
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 6
+        assert sent[1].url == "https://www.googleapis.com/drive/v3/files/1notes?alt=media&supportsAllDrives=true"
+    }
+}
+
+test "a Google Doc is exported as plain text for its preview" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT", 200, ROADMAP)
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT/export", 200, "Q3 roadmap\n1. Launch billing v2\n2. Retire the old importer")
+        let cut = tool("drive_get_file_content", r#"{"accountId":"work","fileId":"1xQ7rT","maxChars":10}"#)
+        assert cut.text == mcpg.testkit.pretty(r#"{"content":"Q3 roadmap","mimeType":"text/plain","fileName":"Q3 roadmap","totalSize":58,"truncated":true,"encoding":"utf-8"}"#)
+        let full = tool("drive_get_full_file_content", r#"{"accountId":"work","fileId":"1xQ7rT"}"#)
+        assert mcpg.j.get_bool(std.json.Value.parse(full.text)?, "truncated") == .Some(false)
+        assert http.ClientStubCtrl.requests()[1].url == "https://www.googleapis.com/drive/v3/files/1xQ7rT/export?mimeType=text%2Fplain"
+    }
+}
+
+test "JSON counts as text and is cut like text" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on(http.Method.Get, media_target("1cfg"), 200, r#"{"region":"ap-south-1","replicas":3}"#)
+        http.ClientStubCtrl.on_get("/drive/v3/files/1cfg", 200, r#"{"id":"1cfg","name":"deploy.json","mimeType":"application/json"}"#)
+        let reply = tool("drive_get_file_content", r#"{"accountId":"work","fileId":"1cfg","maxChars":9}"#)
+        assert reply.text == mcpg.testkit.pretty(r#"{"content":"{\"region\"","mimeType":"application/json","fileName":"deploy.json","totalSize":36,"truncated":true,"encoding":"utf-8"}"#)
+    }
+}
+
+test "a bounded preview of binary content is refused before anything is downloaded" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1photo", 200, r#"{"id":"1photo","name":"team-offsite.png","mimeType":"image/png"}"#)
+        http.ClientStubCtrl.on_get("/drive/v3/files/1draw", 200, r#"{"id":"1draw","name":"Network diagram","mimeType":"application/vnd.google-apps.drawing"}"#)
+        let photo = tool("drive_get_file_content", r#"{"accountId":"work","fileId":"1photo"}"#)
+        assert photo.is_error
+        assert photo.text == mcpg.testkit.pretty(r#"{"code":"VALIDATION_ERROR","message":"\"team-offsite.png\" is image/png, a binary format that cannot be previewed as bounded text. Use drive_download_file to save it to disk, or drive_get_full_file_content to fetch the complete base64 payload."}"#)
+        let drawing = tool("drive_get_file_content", r#"{"accountId":"work","fileId":"1draw","maxChars":50}"#)
+        assert drawing.is_error && drawing.text.contains("\\\"Network diagram\\\" is image/png, a binary format")
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "full content of a binary file and of a Drawing comes back as base64" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 255, 254]
+        http.ClientStubCtrl.on_bytes(http.Method.Get, media_target("1photo"), 200, png.clone())
+        http.ClientStubCtrl.on_get("/drive/v3/files/1photo", 200, r#"{"id":"1photo","name":"team-offsite.png","mimeType":"image/png"}"#)
+        http.ClientStubCtrl.on_get("/drive/v3/files/1draw", 200, r#"{"id":"1draw","name":"Network diagram","mimeType":"application/vnd.google-apps.drawing"}"#)
+        http.ClientStubCtrl.on_bytes(http.Method.Get, .Exact("/drive/v3/files/1draw/export"), 200, png.clone())
+        let photo = tool("drive_get_full_file_content", r#"{"accountId":"work","fileId":"1photo"}"#)
+        assert photo.text == mcpg.testkit.pretty(r#"{"content":"iVBORw0KGgoA//4=","mimeType":"image/png","fileName":"team-offsite.png","totalSize":11,"truncated":false,"encoding":"base64"}"#)
+        let drawing = tool("drive_get_full_file_content", r#"{"accountId":"work","fileId":"1draw"}"#)
+        assert drawing.text == mcpg.testkit.pretty(r#"{"content":"iVBORw0KGgoA//4=","mimeType":"image/png","fileName":"Network diagram","totalSize":11,"truncated":false,"encoding":"base64"}"#)
+        assert http.ClientStubCtrl.requests()[3].url == "https://www.googleapis.com/drive/v3/files/1draw/export?mimeType=image%2Fpng"
+    }
+}
+
+test "comments ask for the full fields mask and convert quoted text and replies" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT/comments", 200, r#"{"nextPageToken":"c-2","comments":[{"id":"AAAB7","author":{"displayName":"Arjun Mehta","emailAddress":"arjun.mehta@example.org","kind":"drive#user"},"content":"Can we move billing v2 to August?","htmlContent":"Can we move billing v2 to August?","quotedFileContent":{"mimeType":"text/html","value":"Launch billing v2"},"anchor":"kix.abc123","createdTime":"2026-03-03T10:00:00.000Z","modifiedTime":"2026-03-03T10:05:00.000Z","resolved":false,"replies":[{"id":"AAAB8","author":{"displayName":"Priya Nair"},"content":"August works.","createdTime":"2026-03-03T11:00:00.000Z"}]},{"id":"AAAC1","author":null,"content":"Typo fixed."}]}"#)
+        let reply = tool("drive_get_comments", r#"{"accountId":"work","fileId":"1xQ7rT"}"#)
+        assert reply.text == mcpg.testkit.pretty(r#"{"comments":[{"id":"AAAB7","author":{"displayName":"Arjun Mehta","emailAddress":"arjun.mehta@example.org"},"content":"Can we move billing v2 to August?","resolved":false,"replies":[{"id":"AAAB8","author":{"displayName":"Priya Nair"},"content":"August works.","createdTime":"2026-03-03T11:00:00.000Z"}],"htmlContent":"Can we move billing v2 to August?","quotedText":"Launch billing v2","anchor":"kix.abc123","createdTime":"2026-03-03T10:00:00.000Z","modifiedTime":"2026-03-03T10:05:00.000Z"},{"id":"AAAC1","author":{},"content":"Typo fixed.","resolved":false,"replies":[]}],"nextPageToken":"c-2"}"#)
+        assert http.ClientStubCtrl.requests()[0].url == "https://www.googleapis.com/drive/v3/files/1xQ7rT/comments?fields=nextPageToken%2C%20comments%28id%2Cauthor%28displayName%2CemailAddress%29%2Ccontent%2ChtmlContent%2CquotedFileContent%28value%29%2Canchor%2CcreatedTime%2CmodifiedTime%2Cresolved%2Creplies%28id%2Cauthor%28displayName%2CemailAddress%29%2Ccontent%2ChtmlContent%2CcreatedTime%2CmodifiedTime%29%29&includeDeleted=false&pageSize=20"
+    }
+}
+
+test "comment page size is clamped and the page token forwarded" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT/comments", 200, r#"{"comments":[]}"#)
+        let _ = tool("drive_get_comments", r#"{"accountId":"work","fileId":"1xQ7rT","pageSize":500,"pageToken":"c-2"}"#)
+        let _ = tool("drive_get_comments", r#"{"accountId":"work","fileId":"1xQ7rT","pageSize":0}"#)
+        let _ = tool("drive_get_comments", r#"{"accountId":"work","fileId":"1xQ7rT","pageSize":-4}"#)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url.ends_with("&includeDeleted=false&pageSize=100&pageToken=c-2")
+        assert sent[1].url.ends_with("&includeDeleted=false&pageSize=1")
+        assert sent[2].url.ends_with("&includeDeleted=false&pageSize=1")
+    }
+}
+
+test "resolved comments are kept by default and dropped on request, keeping the page token" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT/comments", 200, r#"{"nextPageToken":"c-2","comments":[{"id":"AAAB7","content":"Done, thanks.","resolved":true},{"id":"AAAB9","content":"Still open: pricing table.","resolved":false}]}"#)
+        http.ClientStubCtrl.on_get("/drive/v3/files/1done/comments", 200, r#"{"nextPageToken":"c-9","comments":[{"id":"AAAD1","content":"Shipped.","resolved":true}]}"#)
+        let all = std.json.Value.parse(tool("drive_get_comments", r#"{"accountId":"work","fileId":"1xQ7rT"}"#).text)?
+        assert (mcpg.j.get(all, "comments") ?? mcpg.j.null()).len() == 2
+        let kept = std.json.Value.parse(tool("drive_get_comments", r#"{"accountId":"work","fileId":"1xQ7rT","includeResolved":true}"#).text)?
+        assert (mcpg.j.get(kept, "comments") ?? mcpg.j.null()).len() == 2
+        let open = tool("drive_get_comments", r#"{"accountId":"work","fileId":"1xQ7rT","includeResolved":false}"#)
+        assert open.text == mcpg.testkit.pretty(r#"{"comments":[{"id":"AAAB9","author":{},"content":"Still open: pricing table.","resolved":false,"replies":[]}],"nextPageToken":"c-2"}"#)
+        let none = tool("drive_get_comments", r#"{"accountId":"work","fileId":"1done","includeResolved":false}"#)
+        assert none.text == mcpg.testkit.pretty(r#"{"comments":[],"nextPageToken":"c-9"}"#)
+    }
+}
+
+test "replies are listed under their comment and converted" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT/comments/AAAB7/replies", 200, r#"{"nextPageToken":"r-2","replies":[{"id":"AAAB8","author":{"displayName":"Priya Nair","emailAddress":"priya.nair@example.org"},"content":"August works.","htmlContent":"August works.","createdTime":"2026-03-03T11:00:00.000Z","modifiedTime":"2026-03-03T11:00:00.000Z"}]}"#)
+        let reply = tool("drive_get_comment_replies", r#"{"accountId":"work","fileId":"1xQ7rT","commentId":"AAAB7","pageSize":250}"#)
+        assert reply.text == mcpg.testkit.pretty(r#"{"replies":[{"id":"AAAB8","author":{"displayName":"Priya Nair","emailAddress":"priya.nair@example.org"},"content":"August works.","htmlContent":"August works.","createdTime":"2026-03-03T11:00:00.000Z","modifiedTime":"2026-03-03T11:00:00.000Z"}],"nextPageToken":"r-2"}"#)
+        assert http.ClientStubCtrl.requests()[0].url == "https://www.googleapis.com/drive/v3/files/1xQ7rT/comments/AAAB7/replies?fields=nextPageToken%2C%20replies%28id%2Cauthor%28displayName%2CemailAddress%29%2Ccontent%2ChtmlContent%2CcreatedTime%2CmodifiedTime%29&includeDeleted=false&pageSize=100"
+    }
+}
+
+test "a Doc downloads as text by default and as docx or pdf on request, byte for byte" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        let docx: Vec<u8> = [80, 75, 3, 4, 0, 255, 200, 1]
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT", 200, ROADMAP)
+        http.ClientStubCtrl.on_bytes(http.Method.Get, .Target("/drive/v3/files/1xQ7rT/export?mimeType=application%2Fvnd.openxmlformats-officedocument.wordprocessingml.document"), 200, docx.clone())
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT/export", 200, "Q3 roadmap text")
+
+        let plain = tool("drive_download_file", r#"{"accountId":"work","fileId":"1xQ7rT","outputDir":"/downloads/plans"}"#)
+        assert plain.text == mcpg.testkit.pretty(r#"{"filePath":"/downloads/plans/Q3 roadmap.txt","fileName":"Q3 roadmap.txt","mimeType":"text/plain","sizeBytes":15}"#)
+        assert std.sys.Fs.read_text("/downloads/plans/Q3 roadmap.txt")? == "Q3 roadmap text"
+
+        let word = tool("drive_download_file", r#"{"accountId":"work","fileId":"1xQ7rT","outputDir":"/downloads/plans","exportMimeType":"application/vnd.openxmlformats-officedocument.wordprocessingml.document"}"#)
+        assert word.text == mcpg.testkit.pretty(r#"{"filePath":"/downloads/plans/Q3 roadmap.docx","fileName":"Q3 roadmap.docx","mimeType":"application/vnd.openxmlformats-officedocument.wordprocessingml.document","sizeBytes":8}"#)
+        assert std.sys.Fs.read("/downloads/plans/Q3 roadmap.docx")? == docx
+
+        let pdf = tool("drive_download_file", r#"{"accountId":"work","fileId":"1xQ7rT","outputDir":"/downloads/plans","exportMimeType":"application/pdf","fileName":"roadmap-final.pdf"}"#)
+        assert mcpg.j.get_str(std.json.Value.parse(pdf.text)?, "filePath") == .Some("/downloads/plans/roadmap-final.pdf")
+        let blank = tool("drive_download_file", r#"{"accountId":"work","fileId":"1xQ7rT","outputDir":"/downloads/plans","exportMimeType":"   "}"#)
+        assert mcpg.j.get_str(std.json.Value.parse(blank.text)?, "mimeType") == .Some("text/plain")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[5].url == "https://www.googleapis.com/drive/v3/files/1xQ7rT/export?mimeType=application%2Fpdf"
+        assert sent[7].url == "https://www.googleapis.com/drive/v3/files/1xQ7rT/export?mimeType=text%2Fplain"
+    }
+}
+
+test "export formats outside the table take the subtype as extension, or bin" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1sheet", 200, r#"{"id":"1sheet","name":"Headcount","mimeType":"application/vnd.google-apps.spreadsheet"}"#)
+        http.ClientStubCtrl.on_get("/drive/v3/files/1sheet/export", 200, "team,count\nplatform,7\n")
+        let csv = tool("drive_download_file", r#"{"accountId":"work","fileId":"1sheet","outputDir":"/downloads"}"#)
+        assert mcpg.j.get_str(std.json.Value.parse(csv.text)?, "fileName") == .Some("Headcount.csv")
+        let svg = tool("drive_download_file", r#"{"accountId":"work","fileId":"1sheet","outputDir":"/downloads","exportMimeType":"image/svg+xml"}"#)
+        assert mcpg.j.get_str(std.json.Value.parse(svg.text)?, "fileName") == .Some("Headcount.svg")
+        let odd = tool("drive_download_file", r#"{"accountId":"work","fileId":"1sheet","outputDir":"/downloads","exportMimeType":"application/x-custom-thing"}"#)
+        assert mcpg.j.get_str(std.json.Value.parse(odd.text)?, "fileName") == .Some("Headcount.bin")
+    }
+}
+
+test "a regular file downloads as it is under a safe name" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        let pdf: Vec<u8> = [37, 80, 68, 70, 45, 0, 250]
+        http.ClientStubCtrl.on_bytes(http.Method.Get, media_target("1inv"), 200, pdf.clone())
+        http.ClientStubCtrl.on_get("/drive/v3/files/1inv", 200, r#"{"id":"1inv","name":"invoice-0412.pdf","mimeType":"application/pdf"}"#)
+        let reply = tool("drive_download_file", r#"{"accountId":"work","fileId":"1inv","outputDir":"/downloads/","fileName":"../../tmp/april invoice.pdf"}"#)
+        assert reply.text == mcpg.testkit.pretty(r#"{"filePath":"/downloads/april invoice.pdf","fileName":"april invoice.pdf","mimeType":"application/pdf","sizeBytes":7}"#)
+        assert std.sys.Fs.read("/downloads/april invoice.pdf")? == pdf
+        let plain = tool("drive_download_file", r#"{"accountId":"work","fileId":"1inv","outputDir":"/downloads"}"#)
+        assert mcpg.j.get_str(std.json.Value.parse(plain.text)?, "filePath") == .Some("/downloads/invoice-0412.pdf")
+    }
+}
+
+test "exportMimeType is refused for a folder and for a file that is not a Workspace file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/0AFolderPlans", 200, r#"{"id":"0AFolderPlans","name":"Plans","mimeType":"application/vnd.google-apps.folder"}"#)
+        http.ClientStubCtrl.on_get("/drive/v3/files/1inv", 200, r#"{"id":"1inv","name":"invoice-0412.pdf","mimeType":"application/pdf"}"#)
+        let folder = tool("drive_download_file", r#"{"accountId":"work","fileId":"0AFolderPlans","outputDir":"/downloads","exportMimeType":"application/pdf"}"#)
+        assert folder.is_error
+        assert folder.text == mcpg.testkit.pretty(r#"{"code":"VALIDATION_ERROR","message":"Cannot export \"Plans\": it is a folder. exportMimeType only applies to Google Workspace files (Docs, Sheets, Slides, Drawings).","details":{"field":"exportMimeType"}}"#)
+        let file = tool("drive_download_file", r#"{"accountId":"work","fileId":"1inv","outputDir":"/downloads","exportMimeType":"application/pdf"}"#)
+        assert file.text == mcpg.testkit.pretty(r#"{"code":"VALIDATION_ERROR","message":"exportMimeType is only supported for Google Workspace files; \"invoice-0412.pdf\" is application/pdf. Omit exportMimeType to download it as-is.","details":{"field":"exportMimeType"}}"#)
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "an output directory with dot-dot is refused before any Google call" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        let reply = tool("drive_download_file", r#"{"accountId":"work","fileId":"1inv","outputDir":"/downloads/../etc"}"#)
+        assert reply.is_error
+        assert reply.text == mcpg.testkit.pretty(r#"{"code":"UNKNOWN_ERROR","message":"Output directory must not contain \"..\" path segments"}"#)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "text content uploads as multipart with metadata first" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        http.ClientStubCtrl.on_post("/upload/drive/v3/files", 200, r#"{"id":"1new","name":"release-notes.md","mimeType":"text/markdown","parents":["0AFolderPlans"]}"#)
+        let reply = tool("drive_upload_file", r##"{"accountId":"work","name":"release-notes.md","content":"# 2.4.0\n- faster sync","mimeType":"text/markdown","parentFolderId":"0AFolderPlans"}"##)
+        assert !reply.is_error
+        assert reply.text == mcpg.testkit.pretty(r#"{"id":"1new","name":"release-notes.md","mimeType":"text/markdown","parents":["0AFolderPlans"]}"#)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].method == http.Method.Post
+        assert sent[0].url == "https://www.googleapis.com/upload/drive/v3/files?fields=$FIELDS&supportsAllDrives=true&uploadType=multipart"
+        let content_type = sent[0].headers.get("content-type") ?? ""
+        assert content_type.starts_with("multipart/related; boundary=")
+        let boundary = content_type["multipart/related; boundary=".len()..].clone()
+        assert boundary.len() == 32
+        assert mcpg.testkit.body_text(sent[0]) == "--$boundary\r\ncontent-type: application/json\r\n\r\n{\"name\":\"release-notes.md\",\"mimeType\":\"text/markdown\",\"parents\":[\"0AFolderPlans\"]}\r\n--$boundary\r\ncontent-type: text/markdown\r\n\r\n# 2.4.0\n- faster sync\r\n--$boundary--"
+    }
+}
+
+test "base64 content and a file on disk upload their bytes" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        std.sys.Fs.make_dir_all("/work/exports")?
+        std.sys.Fs.write("/work/exports/ledger.csv", std.bytes.of_str("date,amount\n2026-04-12,1840.50\n"))?
+        http.ClientStubCtrl.on_post("/upload/drive/v3/files", 200, r#"{"id":"1up","name":"ledger.csv","mimeType":"text/csv"}"#)
+        let encoded = tool("drive_upload_file", r#"{"accountId":"work","name":"greeting.txt","content":"aGVsbG8gd29ybGQ=","mimeType":"text/plain","isBase64":true}"#)
+        assert !encoded.is_error
+        let from_disk = tool("drive_upload_file", r#"{"accountId":"work","name":"ledger.csv","mimeType":"text/csv","filePath":"/work/exports/ledger.csv"}"#)
+        assert from_disk.text == mcpg.testkit.pretty(r#"{"id":"1up","name":"ledger.csv","mimeType":"text/csv"}"#)
+        let sent = http.ClientStubCtrl.requests()
+        assert mcpg.testkit.body_text(sent[0]).contains("content-type: text/plain\r\n\r\nhello world\r\n--")
+        assert mcpg.testkit.body_text(sent[0]).contains("{\"name\":\"greeting.txt\",\"mimeType\":\"text/plain\"}")
+        assert mcpg.testkit.body_text(sent[1]).contains("content-type: text/csv\r\n\r\ndate,amount\n2026-04-12,1840.50\n\r\n--")
+    }
+}
+
+test "an upload needs exactly one of content and filePath, and a readable file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        let both = tool("drive_upload_file", r#"{"accountId":"work","name":"a.txt","mimeType":"text/plain","content":"hello","filePath":"/work/a.txt"}"#)
+        assert both.is_error && both.text == mcpg.testkit.pretty(r#"{"code":"VALIDATION_ERROR","message":"Provide either \"content\" or \"filePath\", not both"}"#)
+        let neither = tool("drive_upload_file", r#"{"accountId":"work","name":"a.txt","mimeType":"text/plain","content":""}"#)
+        assert neither.text == mcpg.testkit.pretty(r#"{"code":"VALIDATION_ERROR","message":"Must provide either \"content\" or \"filePath\""}"#)
+        let missing = tool("drive_upload_file", r#"{"accountId":"work","name":"a.txt","mimeType":"text/plain","filePath":"/work/absent.txt"}"#)
+        assert missing.text == mcpg.testkit.pretty(r#"{"code":"VALIDATION_ERROR","message":"File not found: /work/absent.txt"}"#)
+        let climbing = tool("drive_upload_file", r#"{"accountId":"work","name":"a.txt","mimeType":"text/plain","filePath":"/work/../etc/hosts"}"#)
+        assert climbing.text == mcpg.testkit.pretty(r#"{"code":"VALIDATION_ERROR","message":"File path must not contain \"..\" path segments"}"#)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "create folder, copy, rename and trash send the right request" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        http.ClientStubCtrl.on_post("/drive/v3/files", 200, r#"{"id":"0ANew","name":"Invoices 2026","mimeType":"application/vnd.google-apps.folder"}"#)
+        http.ClientStubCtrl.on_post("/drive/v3/files/1xQ7rT/copy", 200, r#"{"id":"1copy","name":"Q3 roadmap (draft)","mimeType":"application/vnd.google-apps.document"}"#)
+        http.ClientStubCtrl.on_patch("/drive/v3/files/1xQ7rT", 200, r#"{"id":"1xQ7rT","name":"Q3 roadmap v2","mimeType":"application/vnd.google-apps.document","trashed":true}"#)
+
+        let folder = tool("drive_create_folder", r#"{"accountId":"work","name":"Invoices 2026","parentFolderId":"0AFolderPlans"}"#)
+        assert folder.text == mcpg.testkit.pretty(r#"{"id":"0ANew","name":"Invoices 2026","mimeType":"application/vnd.google-apps.folder"}"#)
+        let copy = tool("drive_copy_file", r#"{"accountId":"work","fileId":"1xQ7rT","name":"Q3 roadmap (draft)"}"#)
+        assert mcpg.j.get_str(std.json.Value.parse(copy.text)?, "id") == .Some("1copy")
+        let plain_copy = tool("drive_copy_file", r#"{"accountId":"work","fileId":"1xQ7rT"}"#)
+        assert !plain_copy.is_error
+        let renamed = tool("drive_rename_file", r#"{"accountId":"work","fileId":"1xQ7rT","name":"Q3 roadmap v2"}"#)
+        assert mcpg.j.get_str(std.json.Value.parse(renamed.text)?, "name") == .Some("Q3 roadmap v2")
+        let trashed = tool("drive_trash_file", r#"{"accountId":"work","fileId":"1xQ7rT"}"#)
+        assert mcpg.j.get_bool(std.json.Value.parse(trashed.text)?, "trashed") == .Some(true)
+
+        let sent = http.ClientStubCtrl.requests()
+        let tail = "?fields=$FIELDS&supportsAllDrives=true"
+        assert sent[0].method == http.Method.Post && sent[0].url == "https://www.googleapis.com/drive/v3/files$tail"
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"name":"Invoices 2026","mimeType":"application/vnd.google-apps.folder","parents":["0AFolderPlans"]}"#
+        assert sent[0].headers.get("content-type") == .Some("application/json")
+        assert sent[1].url == "https://www.googleapis.com/drive/v3/files/1xQ7rT/copy$tail"
+        assert mcpg.testkit.body_text(sent[1]) == r#"{"name":"Q3 roadmap (draft)"}"#
+        assert mcpg.testkit.body_text(sent[2]) == "{}"
+        assert sent[3].method == http.Method.Patch && sent[3].url == "https://www.googleapis.com/drive/v3/files/1xQ7rT$tail"
+        assert mcpg.testkit.body_text(sent[3]) == r#"{"name":"Q3 roadmap v2"}"#
+        assert mcpg.testkit.body_text(sent[4]) == r#"{"trashed":true}"#
+    }
+}
+
+test "moving a file reads its parents first, then swaps them" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1xQ7rT", 200, r#"{"id":"1xQ7rT","name":"Q3 roadmap","mimeType":"application/vnd.google-apps.document","parents":["0AFolderPlans","0AFolderOld"]}"#)
+        http.ClientStubCtrl.on_patch("/drive/v3/files/1xQ7rT", 200, r#"{"id":"1xQ7rT","name":"Q3 roadmap","mimeType":"application/vnd.google-apps.document","parents":["0AArchive"]}"#)
+        let reply = tool("drive_move_file", r#"{"accountId":"work","fileId":"1xQ7rT","newParentId":"0AArchive"}"#)
+        assert reply.text == mcpg.testkit.pretty(r#"{"id":"1xQ7rT","name":"Q3 roadmap","mimeType":"application/vnd.google-apps.document","parents":["0AArchive"]}"#)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2 && sent[1].method == http.Method.Patch
+        assert sent[1].url == "https://www.googleapis.com/drive/v3/files/1xQ7rT?addParents=0AArchive&removeParents=0AFolderPlans%2C0AFolderOld&fields=$FIELDS&supportsAllDrives=true"
+        assert mcpg.testkit.body_text(sent[1]) == ""
+    }
+}
+
+test "sharing and permission changes need confirm: true" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        let share = tool("drive_share_file", r#"{"accountId":"work","fileId":"1xQ7rT","type":"user","role":"reader","emailAddress":"arjun.mehta@example.org"}"#)
+        assert share.is_error
+        assert share.text == mcpg.testkit.pretty(r#"{"code":"CONFIRMATION_REQUIRED","message":"Confirmation required. Set confirm: true to share this file.","details":{"operation":"share this file","hint":"Sharing exposes the file to others. Set confirm: true to proceed."}}"#)
+        let declined = tool("drive_share_file", r#"{"accountId":"work","fileId":"1xQ7rT","type":"anyone","role":"reader","confirm":false}"#)
+        assert mcpg.testkit.code_of(declined) == "CONFIRMATION_REQUIRED"
+        let update = tool("drive_update_permissions", r#"{"accountId":"work","fileId":"1xQ7rT","permissionId":"perm-42","role":"writer"}"#)
+        assert update.text == mcpg.testkit.pretty(r#"{"code":"CONFIRMATION_REQUIRED","message":"Confirmation required. Set confirm: true to update file permissions.","details":{"operation":"update file permissions","hint":"Permission changes affect who can access this file. Set confirm: true to proceed."}}"#)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a confirmed share creates the permission without a notification unless asked" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        http.ClientStubCtrl.on_post("/drive/v3/files/1xQ7rT/permissions", 200, r#"{"kind":"drive#permission","id":"perm-42","type":"user","role":"commenter","emailAddress":"arjun.mehta@example.org","displayName":"Arjun Mehta"}"#)
+        let reply = tool("drive_share_file", r#"{"accountId":"work","fileId":"1xQ7rT","type":"user","role":"commenter","emailAddress":"arjun.mehta@example.org","confirm":true}"#)
+        assert reply.text == mcpg.testkit.pretty(r#"{"type":"user","role":"commenter","id":"perm-42","emailAddress":"arjun.mehta@example.org","displayName":"Arjun Mehta"}"#)
+        let _ = tool("drive_share_file", r#"{"accountId":"work","fileId":"1xQ7rT","type":"domain","role":"reader","domain":"example.org","sendNotification":true,"confirm":true}"#)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://www.googleapis.com/drive/v3/files/1xQ7rT/permissions?sendNotificationEmail=false&fields=id%2C%20type%2C%20role%2C%20emailAddress%2C%20domain%2C%20displayName&supportsAllDrives=true"
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"type":"user","role":"commenter","emailAddress":"arjun.mehta@example.org"}"#
+        assert sent[1].url.contains("?sendNotificationEmail=true&")
+        assert mcpg.testkit.body_text(sent[1]) == r#"{"type":"domain","role":"reader","domain":"example.org"}"#
+    }
+}
+
+test "a confirmed permission update patches the role" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        http.ClientStubCtrl.on_patch("/drive/v3/files/1xQ7rT/permissions/perm-42", 200, r#"{"id":"perm-42"}"#)
+        let reply = tool("drive_update_permissions", r#"{"accountId":"work","fileId":"1xQ7rT","permissionId":"perm-42","role":"writer","confirm":true}"#)
+        assert reply.text == mcpg.testkit.pretty(r#"{"type":"anyone","role":"reader","id":"perm-42"}"#)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == http.Method.Patch
+        assert sent[0].url == "https://www.googleapis.com/drive/v3/files/1xQ7rT/permissions/perm-42?fields=id%2C%20type%2C%20role%2C%20emailAddress%2C%20domain%2C%20displayName&supportsAllDrives=true"
+        assert mcpg.testkit.body_text(sent[0]) == r#"{"role":"writer"}"#
+    }
+}
+
+test "a missing file is a plain not-found for drive:read, marked unambiguous" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1gone", 404, r#"{"error":{"code":404,"message":"File not found: 1gone.","errors":[{"reason":"notFound"}]}}"#)
+        let reply = tool("drive_get_file", r#"{"accountId":"work","fileId":"1gone"}"#)
+        assert reply.is_error
+        assert reply.text == mcpg.testkit.pretty(r#"{"code":"MESSAGE_NOT_FOUND","message":"File not found: 1gone.","details":{"originalError":"File not found: 1gone.","ambiguous":false}}"#)
+    }
+}
+
+test "a missing file is inconclusive for an appfiles-only account, and names an account that can see more" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles", "mail:read"])?
+        mcpg.testkit.add_account("acct-arjun", "arjun.mehta@example.org", .Some("personal"), ["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1shared", 404, r#"{"error":{"code":404,"message":"File not found: 1shared."}}"#)
+        let reply = tool("drive_get_file", r#"{"accountId":"work","fileId":"1shared"}"#)
+        assert reply.is_error
+        let error = std.json.Value.parse(reply.text)?
+        assert mcpg.j.get_str(error, "code") == .Some("DRIVE_FILE_NOT_VISIBLE")
+        assert mcpg.j.get_str(error, "message") == .Some("Account \"work\" holds only drive:appfiles for Drive, which reaches files this server created, plus files you explicitly opened with it. This call failed, but that does NOT mean the file does not exist — it may exist and simply sit outside this grant's reach. Do not report it as missing or nonexistent; say the view from this account is inconclusive. Use google_reauth_account accountId=\"work\" capabilities=[\"mail:read\",\"drive:appfiles\",\"drive:read\"] to add drive:read, which can see every file the account can see, and check again.\n\nAlternatively, these already-connected account(s) already hold drive:read and may be able to see this file directly, at no cost of a new consent screen: personal.")
+        assert mcpg.j.compact(mcpg.j.get(error, "details") ?? mcpg.j.null()) == r#"{"accountRef":"work","ambiguous":true,"currentCapabilities":["mail:read","drive:appfiles"],"suggestedCapabilities":["mail:read","drive:appfiles","drive:read"],"retryable":false,"reauthHelps":true,"requiresHumanApproval":true,"alternativeAccounts":[{"id":"acct-arjun","alias":"personal"}]}"#
+    }
+}
+
+test "a forbidden read is inconclusive for appfiles-only too, and unambiguous with drive:read" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        mcpg.testkit.add_account("acct-arjun", "arjun.mehta@example.org", .None, ["drive:read"])?
+        http.ClientStubCtrl.on_get("/drive/v3/files/1locked/comments", 403, r#"{"error":{"code":403,"message":"The user does not have sufficient permissions for file 1locked. Access forbidden."}}"#)
+        let narrow = tool("drive_get_comments", r#"{"accountId":"work","fileId":"1locked"}"#)
+        assert mcpg.testkit.code_of(narrow) == "DRIVE_FILE_NOT_VISIBLE"
+        assert narrow.text.contains("no cost of a new consent screen: acct-arjun.")
+        let wide = tool("drive_get_comments", r#"{"accountId":"acct-arjun","fileId":"1locked"}"#)
+        assert wide.text == mcpg.testkit.pretty(r#"{"code":"CAPABILITY_INSUFFICIENT","message":"Permission denied. The account may need additional capabilities.","details":{"originalError":"The user does not have sufficient permissions for file 1locked. Access forbidden.","ambiguous":false}}"#)
+    }
+}
+
+test "write tools and Shared Drive listing use the plain error reading" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:appfiles"])?
+        mcpg.testkit.add_account("acct-arjun", "arjun.mehta@example.org", .None, ["drive:read"])?
+        http.ClientStubCtrl.on_patch("/drive/v3/files/1gone", 404, r#"{"error":{"code":404,"message":"File not found: 1gone."}}"#)
+        http.ClientStubCtrl.on_get("/drive/v3/drives", 429, r#"{"error":{"code":429,"message":"User rate limit exceeded."}}"#)
+        http.ClientStubCtrl.on_post("/drive/v3/files", 500, "upstream exploded")
+        let rename = tool("drive_rename_file", r#"{"accountId":"work","fileId":"1gone","name":"x.txt"}"#)
+        assert rename.text == mcpg.testkit.pretty(r#"{"code":"MESSAGE_NOT_FOUND","message":"File not found: 1gone.","details":{"originalError":"File not found: 1gone."}}"#)
+        let drives = tool("drive_list_shared_drives", r#"{"accountId":"acct-arjun"}"#)
+        assert drives.text == mcpg.testkit.pretty(r#"{"code":"RATE_LIMITED","message":"Rate limited. Please try again later.","details":{"originalError":"User rate limit exceeded."}}"#)
+        let folder = tool("drive_create_folder", r#"{"accountId":"work","name":"Invoices 2026"}"#)
+        assert folder.text == mcpg.testkit.pretty(r#"{"code":"UNKNOWN_ERROR","message":"Request failed with status code 500"}"#)
+    }
+}
+
+test "an account whose token is gone reports that, not a crash" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, mcpg.Tokens.Memory, http.Client.Stub(.empty()) } {
+        seed(["drive:read"])?
+        mcpg.Tokens.remove("acct-priya")?
+        let reply = tool("drive_get_file", r#"{"accountId":"work","fileId":"1xQ7rT"}"#)
+        assert reply.is_error
+        assert reply.text == mcpg.testkit.pretty(r#"{"code":"UNKNOWN_ERROR","message":"No token found for account acct-priya"}"#)
+    }
+}

@@ -1,0 +1,21 @@
+/// Cache statistics for the `cache://stats` resource. The TypeScript server has a response
+/// cache that no tool stores anything in, so its statistics are always zero. Only the
+/// statistics are kept here; add the cache itself when a tool starts to use one.
+namespace mcpg.cache
+
+@derive(Eq, Show, Copy)
+pub struct Stats {
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub evictions: u64 = 0
+    pub size: u64 = 0
+}
+
+/// The share of reads that hit, as a percentage with two decimals: `"66.67%"`.
+pub fn Stats.hit_rate(s: Stats) -> str {
+    let total = s.hits + s.misses
+    if total == 0 { return "0.00%" }
+    let hundredths = (s.hits * 100_000 / total + 5) / 10
+    let cents = hundredths % 100
+    "${hundredths / 100}.${if cents < 10 { "0$cents" } else { "$cents" }}%"
+}

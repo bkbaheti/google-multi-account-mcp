@@ -1,0 +1,32 @@
+namespace mcpg.validate
+
+priv const SEARCH: str = r#"{"type":"object","properties":{"accountId":{"type":"string"},"query":{"type":"string"},"maxResults":{"type":"number"},"format":{"type":"string","enum":["minimal","full"]},"labels":{"type":"array","items":{"type":"string"}},"criteria":{"type":"object","properties":{"from":{"type":"string"}}}},"required":["accountId","query"]}"#
+
+priv fn issues_for(args: str) -> str fails { std.json.Bad } {
+    mcpg.j.compact(mcpg.j.arr(problems(std.json.Value.parse(SEARCH)?, std.json.Value.parse(args)?)))
+}
+
+test "arguments that fit the schema have no problems" {
+    assert issues_for(r#"{"accountId":"a","query":"q","maxResults":5,"format":"full","labels":["x"],"criteria":{"from":"b"},"extra":1}"#)? == "[]"
+}
+
+test "a missing required field is reported as undefined" {
+    assert issues_for(r#"{"accountId":"a"}"#)? == r#"[{"expected":"string","code":"invalid_type","path":["query"],"message":"Invalid input: expected string, received undefined"}]"#
+}
+
+test "wrong types are reported in schema order with the JavaScript type name" {
+    assert issues_for(r#"{"accountId":7,"query":null,"maxResults":[]}"#)? == r#"[{"expected":"string","code":"invalid_type","path":["accountId"],"message":"Invalid input: expected string, received number"},{"expected":"string","code":"invalid_type","path":["query"],"message":"Invalid input: expected string, received null"},{"expected":"number","code":"invalid_type","path":["maxResults"],"message":"Invalid input: expected number, received array"}]"#
+}
+
+test "a value outside an enum lists the allowed options" {
+    assert issues_for(r#"{"accountId":"a","query":"q","format":"huge"}"#)? == r#"[{"code":"invalid_value","values":["minimal","full"],"path":["format"],"message":"Invalid option: expected one of \"minimal\"|\"full\""}]"#
+}
+
+test "array items and nested fields carry their path" {
+    assert issues_for(r#"{"accountId":"a","query":"q","labels":["a",2],"criteria":{"from":5}}"#)? == r#"[{"expected":"string","code":"invalid_type","path":["labels",1],"message":"Invalid input: expected string, received number"},{"expected":"string","code":"invalid_type","path":["criteria","from"],"message":"Invalid input: expected string, received number"}]"#
+}
+
+test "problems print as a two-space JSON array" {
+    let issues = problems(std.json.Value.parse(SEARCH)?, std.json.Value.parse(r#"{"accountId":"a"}"#)?)
+    assert describe(issues) == "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"query\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]"
+}

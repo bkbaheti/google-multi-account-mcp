@@ -1,0 +1,36 @@
+/// Event colours. Google's `colors.get` returns ids and hex values only; the names people
+/// see in the Calendar UI ("Tomato", "Basil") are kept here. Event and calendar palettes are
+/// separate, so this table is for events only.
+namespace mcpg.calendar
+
+/// The Calendar UI name of each event colour, by id 1 to 11.
+pub fn event_color_names() -> Vec<(str, str)> {
+    [
+        ("1", "Lavender"), ("2", "Sage"), ("3", "Grape"), ("4", "Flamingo"), ("5", "Banana"), ("6", "Tangerine"),
+        ("7", "Peacock"), ("8", "Graphite"), ("9", "Blueberry"), ("10", "Basil"), ("11", "Tomato"),
+    ]
+}
+
+/// The UI name of an event colour id, or `None` for an unknown id.
+pub fn event_color_name(id: str) -> Option<str> {
+    for pair in event_color_names() {
+        if pair.0 == id { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// The id Google expects for a colour id or a Calendar UI colour name. Checked here because
+/// Google's own error says only "Invalid color id value.".
+pub fn resolve_event_color_id(input: str) -> str fails { mcpg.Failure } {
+    let trimmed = input.trim()
+    for pair in event_color_names() {
+        if pair.0 == trimmed { return trimmed }
+    }
+    let lowered = mcpg.text.lower(trimmed)
+    for pair in event_color_names() {
+        if mcpg.text.lower(pair.1) == lowered { return pair.0.clone() }
+    }
+    let names: Vec<str> = []
+    for pair in event_color_names() { names.push("${pair.1} (${pair.0})") }
+    fail mcpg.Failure { message: "Invalid event color: \"$input\". Use an id 1-11 or a Calendar colour name: ${std.text.join(names, ", ")}." }
+}

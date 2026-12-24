@@ -1,0 +1,170 @@
+/// Helpers for the Calendar tool tests, and tests of the pieces with no HTTP in them.
+namespace mcpg.calendar
+
+priv const API: str = "https://www.googleapis.com/calendar/v3"
+
+/// Two accounts: `work` reads and writes calendars, `home` only writes events.
+priv fn seed_accounts() needs { std.sys.Env.TestControl, std.sys.Env, std.sys.Fs, mcpg.Tokens } fails { mcpg.Failure } {
+    mcpg.testkit.use_memory_config()
+    mcpg.testkit.add_account("acct-work", "meera.iyer@northwind.example", .Some("work"), ["calendar:read", "calendar:write"])?
+    mcpg.testkit.add_account("acct-home", "meera.iyer@fastmail.example", .Some("home"), ["calendar:write"])?
+}
+
+/// Runs a Calendar tool with JSON arguments.
+priv fn run_tool(name: str, args: str) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, mcpg.Tokens, http.Client } fails { std.json.Bad } {
+    call(name, std.json.Value.parse(args)?) ?? mcpg.Reply { text: "not a calendar tool", is_error: true }
+}
+
+test "colour ids pass through and names resolve whatever their case or spacing" {
+    assert resolve_event_color_id("11")? == "11"
+    assert resolve_event_color_id("1")? == "1"
+    assert resolve_event_color_id("Tomato")? == "11"
+    assert resolve_event_color_id("  basil ")? == "10"
+    assert resolve_event_color_id("PEACOCK")? == "7"
+    assert resolve_event_color_id(" 9 ")? == "9"
+}
+
+test "every colour name maps to its id" {
+    let expected: Vec<(str, str)> = [("Lavender", "1"), ("Sage", "2"), ("Grape", "3"), ("Flamingo", "4"), ("Banana", "5"), ("Tangerine", "6"), ("Peacock", "7"), ("Graphite", "8"), ("Blueberry", "9"), ("Basil", "10"), ("Tomato", "11")]
+    for pair in expected {
+        assert resolve_event_color_id(pair.0)? == pair.1
+        assert event_color_name(pair.1) == .Some(pair.0.clone())
+    }
+    assert event_color_name("12") == .None
+}
+
+test "a colour outside the palette is refused with the range and the names" {
+    let listed = "Lavender (1), Sage (2), Grape (3), Flamingo (4), Banana (5), Tangerine (6), Peacock (7), Graphite (8), Blueberry (9), Basil (10), Tomato (11)"
+    assert (try resolve_event_color_id("12")) == .Err(mcpg.Failure { message: "Invalid event color: \"12\". Use an id 1-11 or a Calendar colour name: $listed." })
+    assert (try resolve_event_color_id("0")) is .Err(_)
+    assert (try resolve_event_color_id("01")) is .Err(_)
+    assert (try resolve_event_color_id("")) is .Err(_)
+    assert (try resolve_event_color_id("Crimson")) == .Err(mcpg.Failure { message: "Invalid event color: \"Crimson\". Use an id 1-11 or a Calendar colour name: $listed." })
+}
+
+test "a meeting code is read from a bare code or a Meet URL" {
+    assert normalize_meeting_code("abc-defg-hij")? == "abc-defg-hij"
+    assert normalize_meeting_code("https://meet.google.com/abc-defg-hij")? == "abc-defg-hij"
+    assert normalize_meeting_code("meet.google.com/abc-defg-hij")? == "abc-defg-hij"
+    assert normalize_meeting_code("http://MEET.google.com/abc-defg-hij")? == "abc-defg-hij"
+    assert normalize_meeting_code("https://meet.google.com/abc-defg-hij?authuser=0")? == "abc-defg-hij"
+    assert normalize_meeting_code("https://meet.google.com/abc-defg-hij/extra#frag")? == "abc-defg-hij"
+    assert normalize_meeting_code("  ABC-DEFG-HIJ  ")? == "abc-defg-hij"
+}
+
+test "a malformed meeting code is refused and quoted back" {
+    let cases: Vec<str> = ["nonsense", "", "abc-defg-hi", "abcd-efg-hij", "abc defg hij", "ab1-defg-hij", "https://zoom.us/j/123", "https://meet.google.com/"]
+    for given in cases {
+        assert (try normalize_meeting_code(given)) == .Err(mcpg.Failure { message: "Invalid Google Meet meeting code: \"$given\". Expected a code like \"abc-defg-hij\" or a https://meet.google.com/... URL." })
+    }
+}
+
+test "an existing conference is attached by solution and entry point, with no create request" {
+    provide { std.sys.Random.Fixed } {
+        let body = build_conference_data(Conferencing.Existing("https://meet.google.com/QRS-TUVW-XYZ"))?
+        assert mcpg.j.compact(body) == r#"{"conferenceId":"qrs-tuvw-xyz","conferenceSolution":{"key":{"type":"hangoutsMeet"}},"entryPoints":[{"entryPointType":"video","uri":"https://meet.google.com/qrs-tuvw-xyz","meetingCode":"qrs-tuvw-xyz"}]}"#
+        assert mcpg.j.compact(build_conference_data(Conferencing.Existing("qrs-tuvw-xyz"))?) == mcpg.j.compact(body)
+        assert !mcpg.j.has(body, "createRequest")
+    }
+}
+
+test "a new conference is a create request with a UUID request id, and removal is null" {
+    provide { std.sys.Random.Fixed } {
+        let body = build_conference_data(Conferencing.GoogleMeet)?
+        let request = mcpg.j.get(body, "createRequest") ?? mcpg.j.null()
+        let id = mcpg.j.text(request, "requestId")
+        assert id.len() == 36 && id.byte(8) == '-' && id.byte(14) == '4'
+        assert mcpg.j.compact(mcpg.j.get(request, "conferenceSolutionKey") ?? mcpg.j.null()) == r#"{"type":"hangoutsMeet"}"#
+        assert mcpg.j.keys(body) == ["createRequest"]
+        assert build_conference_data(Conferencing.Remove)?.is_null()
+    }
+}
+
+test "conferencing options resolve to one request" {
+    assert resolve_conferencing(std.json.Value.parse("{}")?, true)? == .None
+    assert resolve_conferencing(std.json.Value.parse(r#"{"addMeet":true}"#)?, true)? == .Some(Conferencing.GoogleMeet)
+    assert resolve_conferencing(std.json.Value.parse(r#"{"meetingCode":"https://meet.google.com/ABC-DEFG-HIJ"}"#)?, true)? == .Some(Conferencing.Existing("abc-defg-hij"))
+    assert resolve_conferencing(std.json.Value.parse(r#"{"removeConferencing":true}"#)?, true)? == .Some(Conferencing.Remove)
+    assert resolve_conferencing(std.json.Value.parse(r#"{"addMeet":false,"removeConferencing":false}"#)?, true)? == .None
+    // A tool without removeConferencing in its schema never sees it.
+    assert resolve_conferencing(std.json.Value.parse(r#"{"removeConferencing":true}"#)?, false)? == .None
+}
+
+test "a malformed or empty meeting code is a validation error on the conferencing field" {
+    let malformed = try resolve_conferencing(std.json.Value.parse(r#"{"meetingCode":"nonsense"}"#)?, true)
+    assert malformed == .Err(mcpg.errors.validation("Invalid Google Meet meeting code: \"nonsense\". Expected a code like \"abc-defg-hij\" or a https://meet.google.com/... URL.", .Some("conferencing")))
+    let empty = try resolve_conferencing(std.json.Value.parse(r#"{"meetingCode":""}"#)?, true)
+    assert empty is .Err(_)
+}
+
+test "two conferencing options together are refused by name" {
+    let both = try resolve_conferencing(std.json.Value.parse(r#"{"addMeet":true,"meetingCode":"abc-defg-hij"}"#)?, true)
+    assert both == .Err(mcpg.errors.validation("Only one conferencing option may be set, but addMeet and meetingCode were given.", .Some("conferencing")))
+    let add_remove = try resolve_conferencing(std.json.Value.parse(r#"{"addMeet":true,"removeConferencing":true}"#)?, true)
+    assert add_remove == .Err(mcpg.errors.validation("Only one conferencing option may be set, but addMeet and removeConferencing were given.", .Some("conferencing")))
+    let code_remove = try resolve_conferencing(std.json.Value.parse(r#"{"meetingCode":"abc-defg-hij","removeConferencing":true}"#)?, true)
+    assert code_remove == .Err(mcpg.errors.validation("Only one conferencing option may be set, but meetingCode and removeConferencing were given.", .Some("conferencing")))
+    let all = try resolve_conferencing(std.json.Value.parse(r#"{"addMeet":true,"meetingCode":"abc-defg-hij","removeConferencing":true}"#)?, true)
+    assert all == .Err(mcpg.errors.validation("Only one conferencing option may be set, but addMeet and meetingCode and removeConferencing were given.", .Some("conferencing")))
+}
+
+test "colour options resolve to keep, set or reset, and both together are refused" {
+    assert resolve_event_color(std.json.Value.parse("{}")?, true)? == ColorChange.Keep
+    assert resolve_event_color(std.json.Value.parse(r#"{"colorId":"Sage"}"#)?, true)? == ColorChange.Set("2")
+    assert resolve_event_color(std.json.Value.parse(r#"{"resetColor":true}"#)?, true)? == ColorChange.Reset
+    assert resolve_event_color(std.json.Value.parse(r#"{"resetColor":false}"#)?, true)? == ColorChange.Keep
+    assert resolve_event_color(std.json.Value.parse(r#"{"resetColor":true}"#)?, false)? == ColorChange.Keep
+    let both = try resolve_event_color(std.json.Value.parse(r#"{"colorId":"3","resetColor":true}"#)?, true)
+    assert both == .Err(mcpg.errors.validation("Only one of colorId and resetColor may be set, but both were given.", .Some("colorId")))
+    let bad = try resolve_event_color(std.json.Value.parse(r#"{"colorId":"42"}"#)?, true)
+    assert bad is .Err(_)
+}
+
+test "every update argument a guest could notice blocks the colour-only path" {
+    // The schema fields that may stay off the list: addressing, confirm and the colour options.
+    let exempt: Vec<str> = ["accountId", "eventId", "calendarId", "confirm", "colorId", "resetColor"]
+    let schema = ""
+    for tool in mcpg.catalog.calendar() {
+        if tool.name == "calendar_update_event" { schema = tool.schema.clone() }
+    }
+    let properties = mcpg.j.get(std.json.Value.parse(schema)?, "properties") ?? mcpg.j.null()
+    let declared = mcpg.j.keys(properties)
+    assert declared.len() > 10
+    for field in declared {
+        assert exempt.contains(field) || changes_the_event().contains(field)
+    }
+    for field in changes_the_event() { assert declared.contains(field) }
+
+    assert is_color_only_update(std.json.Value.parse(r#"{"eventId":"e","colorId":"5","confirm":false}"#)?, ColorChange.Set("5"))
+    assert is_color_only_update(std.json.Value.parse(r#"{"eventId":"e","resetColor":true}"#)?, ColorChange.Reset)
+    assert !is_color_only_update(std.json.Value.parse(r#"{"eventId":"e","summary":"x"}"#)?, ColorChange.Keep)
+    assert !is_color_only_update(std.json.Value.parse(r#"{"eventId":"e","colorId":"5","addMeet":false}"#)?, ColorChange.Set("5"))
+    assert !is_color_only_update(std.json.Value.parse(r#"{"eventId":"e","colorId":"5","location":"Room 4"}"#)?, ColorChange.Set("5"))
+}
+
+test "a patch body is colour-only when colorId is its one key" {
+    assert is_color_only_patch(std.json.Value.parse(r#"{"colorId":"5"}"#)?)
+    assert is_color_only_patch(std.json.Value.parse(r#"{"colorId":null}"#)?)
+    assert !is_color_only_patch(std.json.Value.parse(r#"{"colorId":"5","summary":"x"}"#)?)
+    assert !is_color_only_patch(std.json.Value.parse("{}")?)
+}
+
+test "gates: reads accept either calendar capability, calendar lists and free/busy need calendar:read, writes need calendar:write" {
+    for name in ["calendar_list_events", "calendar_get_event", "calendar_search_events"] {
+        assert gate_for(name) == .Some(mcpg.caps.Gate { accept: ["calendar:read", "calendar:write"], remedy: "calendar:read" })
+    }
+    for name in ["calendar_list_calendars", "calendar_list_colors", "calendar_freebusy"] {
+        assert gate_for(name) == .Some(mcpg.caps.gate("calendar:read"))
+    }
+    for name in ["calendar_create_event", "calendar_update_event", "calendar_delete_event", "calendar_rsvp", "calendar_move_event"] {
+        assert gate_for(name) == .Some(mcpg.caps.gate("calendar:write"))
+    }
+    assert gate_for("gmail_search_messages") == .None
+    // Every Calendar tool in the catalog has a gate, and every gate names a real remedy.
+    for tool in mcpg.catalog.calendar() {
+        let gate = gate_for(tool.name) ?? mcpg.caps.Gate { accept: [], remedy: "" }
+        assert gate.is_valid()
+        assert gate.escalation == .None
+    }
+    assert mcpg.catalog.calendar().len() == 11
+}

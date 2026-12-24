@@ -1,0 +1,106 @@
+namespace mcpg.files
+
+test "megabytes print with one decimal" {
+    assert megabytes(GMAIL_MAX_ATTACHMENT_BYTES) == "25.0"
+    assert megabytes(DRIVE_MAX_UPLOAD_BYTES) == "50.0"
+    assert megabytes(27_787_264) == "26.5"
+    assert megabytes(0) == "0.0"
+}
+
+test "a path with dot-dot is refused before anything is read" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert read("/tmp/../etc/passwd", 100) == .Err("File path must not contain \"..\" path segments")
+    }
+}
+
+test "a missing file, a directory and an oversized file are each named" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/data/dir")?
+        std.sys.Fs.write("/data/big.bin", std.bytes.of_str("0123456789"))?
+        assert read("/data/none.txt", 100) == .Err("File not found: /data/none.txt")
+        assert read("/data/dir", 100) == .Err("Path is not a regular file: /data/dir")
+        assert read("/data/big.bin", 4) == .Err("File too large: 0.0 MB exceeds 0.0 MB limit (/data/big.bin)")
+    }
+}
+
+test "a file is read whole and a relative path resolves against the working directory" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/work/docs")?
+        std.sys.Fs.write("/work/docs/note.txt", std.bytes.of_str("hello"))?
+        assert read("docs/note.txt", 100) == .Ok(std.bytes.of_str("hello"))
+        assert read("/work/docs/./note.txt", 5) == .Ok(std.bytes.of_str("hello"))
+    }
+}
+
+test "base64 encodes in both alphabets and decodes either" {
+    let bytes: Vec<u8> = [251, 255, 254, 1]
+    assert base64(bytes) == "+//+AQ=="
+    assert base64url(bytes) == "-__-AQ"
+    assert base64_decode("+//+AQ==") == .Some(bytes.clone())
+    assert base64_decode("-__-AQ") == .Some(bytes)
+    assert base64_decode("aGVsbG8=") == .Some(std.bytes.of_str("hello"))
+    assert base64_decode("a*b") == .None
+}
+
+test "base64 content decodes the way Node reads it" {
+    assert base64_decode_lenient("aGVsbG8gd29ybGQ=") == std.bytes.of_str("hello world")
+    assert base64_decode_lenient("aGVsbG8gd29ybGQ") == std.bytes.of_str("hello world")
+    assert base64_decode_lenient("aGVs\nbG8g d29y bGQ=") == std.bytes.of_str("hello world")
+    assert base64_decode_lenient("-__-AQ") == [251, 255, 254, 1]
+    assert base64_decode_lenient("") == []
+}
+
+test "safe names replace both kinds of path separator, and paths join as Node joins them" {
+    assert safe_name("../../etc/passwd") == ".._.._etc_passwd"
+    assert safe_name("C:\\Users\\meera\\q3.xlsx") == "C:_Users_meera_q3.xlsx"
+    assert safe_name("invoice.pdf") == "invoice.pdf"
+    assert join("/downloads/june/", "a.pdf") == "/downloads/june/a.pdf"
+    assert join("./out", "a.pdf") == "out/a.pdf"
+    assert join("out//files", "a.pdf") == "out/files/a.pdf"
+}
+
+test "directories are made with their parents and files written, and a blocked path says no" {
+    provide { std.sys.MemFs } {
+        assert make_dirs("/exports/2026/june")
+        assert write("/exports/2026/june/notes.txt", std.bytes.of_str("minutes"))
+        assert std.sys.Fs.read_text("/exports/2026/june/notes.txt")? == "minutes"
+        assert !make_dirs("/exports/2026/june/notes.txt/deeper")
+        assert !write("/missing/dir/notes.txt", std.bytes.of_str("x"))
+    }
+}
+
+test "base64 with a character outside ASCII is refused, not a crash" {
+    assert base64_decode("aGk=é") == .None
+    assert base64_decode("aGVsbG8\n") == .Some(std.bytes.of_str("hello"))
+}
+
+test "joining keeps an absolute second part inside the first, as Node's path.join does" {
+    assert join("/downloads/safe", "/abs/evil_report.pdf") == "/downloads/safe/abs/evil_report.pdf"
+    assert join("/downloads/safe/", "report.pdf") == "/downloads/safe/report.pdf"
+    assert join("/downloads", "./a/../b.txt") == "/downloads/b.txt"
+}
+
+test "on a real disk a linked file is read through its link and a write keeps the link" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("mcpg-files")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let real = dir.join("real.txt")?
+        let link = dir.join("link.txt")?
+        std.sys.Fs.write(real, std.bytes.of_str("quarterly numbers"))?
+        std.sys.Fs.symlink(real, link)?
+        assert read(link, 100) == .Ok(std.bytes.of_str("quarterly numbers"))
+        assert write(link, std.bytes.of_str("updated"))
+        assert std.sys.Fs.read_text(real)? == "updated"
+        let missing = dir.join("missing.txt")?
+        assert read(missing, 100) == .Err("File not found: $missing")
+        assert read(dir.path(), 100) == .Err("Path is not a regular file: ${dir.path()}")
+    }
+}
+
+test "on a real disk a relative path resolves against the directory the process runs in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let here = std.sys.Fs.resolve(".")?
+        assert absolute("notes/today.txt") == "$here/notes/today.txt"
+    }
+}

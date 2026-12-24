@@ -1,0 +1,87 @@
+/// Conferencing on an event. Google accepts conference data in two exclusive ways:
+/// `createRequest` mints a new conference, while `conferenceSolution` plus `entryPoints`
+/// attaches an existing one. Both need `conferenceDataVersion: 1`.
+namespace mcpg.calendar
+
+/// How an event should be conferenced.
+@derive(Eq, Show)
+pub enum Conferencing {
+    /// Mint a new Google Meet conference.
+    GoogleMeet
+    /// Attach the existing conference with this normalized meeting code.
+    Existing { meeting_code: str }
+    /// Clear any conference on the event.
+    Remove
+}
+
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+/// Meet codes are three, four and three lowercase letters: `abc-defg-hij`.
+priv fn is_meet_code(code: str) -> bool {
+    if code.len() != 12 { return false }
+    for n in 0..12 {
+        let c = code.byte(n)
+        if n == 3 || n == 8 {
+            if c != '-' { return false }
+        } else if !is_lower(c) {
+            return false
+        }
+    }
+    true
+}
+
+/// The text after `meet.google.com/` up to the next `?`, `#` or `/`, when `text` is a Meet
+/// URL with or without its scheme. `None` otherwise, or when that part is empty.
+priv fn code_from_url(text: str) -> Option<str> {
+    let lowered = mcpg.text.lower(text)
+    let rest_at: u64 = if lowered.starts_with("https://") { 8 } else if lowered.starts_with("http://") { 7 } else { 0 }
+    let host = "meet.google.com/"
+    if !lowered[rest_at..].starts_with(host) { return .None }
+    let from = rest_at + host.len()
+    let to = from
+    while to < text.len() {
+        let c = text.byte(to)
+        if c == '?' || c == '#' || c == '/' { break }
+        to += 1
+    }
+    if to == from { return .None }
+    .Some(text[from..to].clone())
+}
+
+/// The normalized meeting code from a Meet URL or a bare code. A typo is refused, because an
+/// unchecked one makes an event whose join button leads nowhere.
+pub fn normalize_meeting_code(input: str) -> str fails { mcpg.Failure } {
+    let trimmed = input.trim()
+    let code = mcpg.text.lower(code_from_url(trimmed) ?? trimmed)
+    if !is_meet_code(code) {
+        fail mcpg.Failure { message: "Invalid Google Meet meeting code: \"$input\". Expected a code like \"abc-defg-hij\" or a https://meet.google.com/... URL." }
+    }
+    code
+}
+
+/// Google's `conferenceData` body for a request. `Remove` is `null`, which clears it.
+pub fn build_conference_data(request: Conferencing) -> std.json.Value needs { std.sys.Random } fails { mcpg.Failure } {
+    match request {
+        .Remove => mcpg.j.null(),
+        .GoogleMeet => {
+            // requestId is an idempotency key, not a meeting code.
+            let id = try { std.Uuid.v4()?.text() } catch { _ => fail mcpg.Failure { message: "Could not generate a conference request id" } }
+            mcpg.j.obj([("createRequest", mcpg.j.obj([
+                ("requestId", mcpg.j.s(id)),
+                ("conferenceSolutionKey", mcpg.j.obj([("type", mcpg.j.s("hangoutsMeet"))])),
+            ]))])
+        },
+        .Existing(given) => {
+            let code = normalize_meeting_code(given)?
+            mcpg.j.obj([
+                ("conferenceId", mcpg.j.s(code)),
+                ("conferenceSolution", mcpg.j.obj([("key", mcpg.j.obj([("type", mcpg.j.s("hangoutsMeet"))]))])),
+                ("entryPoints", mcpg.j.arr([mcpg.j.obj([
+                    ("entryPointType", mcpg.j.s("video")),
+                    ("uri", mcpg.j.s("https://meet.google.com/$code")),
+                    ("meetingCode", mcpg.j.s(code)),
+                ])])),
+            ])
+        },
+    }
+}

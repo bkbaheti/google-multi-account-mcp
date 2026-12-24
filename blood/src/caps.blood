@@ -1,0 +1,191 @@
+/// Per-service capabilities. A capability names one permission on one Google service, and a
+/// tool's gate asks for a capability directly.
+namespace mcpg.caps
+
+pub const USERINFO_EMAIL_SCOPE: str = "https://www.googleapis.com/auth/userinfo.email"
+
+/// Every capability, in display order.
+pub fn all() -> Vec<str> {
+    ["mail:read", "mail:compose", "mail:modify", "mail:settings", "drive:read", "drive:appfiles", "calendar:read", "calendar:write"]
+}
+
+/// The Google scopes one capability requests. Unknown names request nothing.
+pub fn scopes_of(capability: str) -> Vec<str> {
+    match capability {
+        "mail:read" => ["https://www.googleapis.com/auth/gmail.readonly"],
+        "mail:compose" => ["https://www.googleapis.com/auth/gmail.compose"],
+        "mail:modify" => ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.labels"],
+        "mail:settings" => ["https://www.googleapis.com/auth/gmail.settings.basic"],
+        "drive:read" => ["https://www.googleapis.com/auth/drive.readonly"],
+        "drive:appfiles" => ["https://www.googleapis.com/auth/drive.file"],
+        "calendar:read" => ["https://www.googleapis.com/auth/calendar.readonly"],
+        "calendar:write" => ["https://www.googleapis.com/auth/calendar.events"],
+        _ => [],
+    }
+}
+
+/// What a person or an agent reads about a capability before granting or using it.
+pub struct Info {
+    pub name: str
+    pub can_do: str
+    pub cannot_do: str
+    pub reach: str
+}
+
+/// The one description of each capability. Two entries state facts checked against Google's
+/// per-method scope list: `mail:modify` does include compose and send, and `calendar:write`
+/// cannot list calendars.
+pub fn info(capability: str) -> Info {
+    match capability {
+        "mail:read" => Info { name: "Read mail", can_do: "Read and search your email, and list your labels.", cannot_do: "Cannot send, reply, label, archive or delete anything.", reach: "Every message and label in the mailbox." },
+        "mail:compose" => Info { name: "Compose mail", can_do: "Write drafts and send email. Despite the name, this capability sends — it does not only compose.", cannot_do: "Cannot read any message already in your mailbox, not even replies to what it sends.", reach: "Drafts and messages this capability creates." },
+        "mail:modify" => Info { name: "Full mail", can_do: "Read, send, and organise mail: labels, archive, trash. Includes everything mail:read and mail:compose do — you do not need to grant those as well.", cannot_do: "Cannot manage filters or the vacation auto-reply.", reach: "Every message and label in the mailbox." },
+        "mail:settings" => Info { name: "Mail settings", can_do: "Manage filters and the vacation auto-reply.", cannot_do: "Cannot read or send mail.", reach: "Mailbox-wide filter and vacation-responder settings." },
+        "drive:read" => Info { name: "Read Drive", can_do: "See and download every file in this Drive, read-only. Includes files other people shared with you, and every Shared Drive you belong to.", cannot_do: "Cannot create, edit, move or share anything.", reach: "Every file and Shared Drive the account can see." },
+        "drive:appfiles" => Info { name: "App-created Drive files", can_do: "Create files and folders, and read, edit, share and delete the ones within its reach.", cannot_do: "Cannot see anything else in your Drive — searches return an empty list rather than an error.", reach: "Files this server created, plus files you explicitly opened with it." },
+        "calendar:read" => Info { name: "Read calendar", can_do: "See your calendars, your events, and when you are free or busy. Required to list which calendars exist.", cannot_do: "Cannot create or change events.", reach: "Every calendar the account can see." },
+        "calendar:write" => Info { name: "Write calendar", can_do: "Create, edit, move, delete events, and RSVP.", cannot_do: "Cannot list your calendars or check free/busy — grant calendar:read as well, or the agent can only reach the \"primary\" calendar.", reach: "Events on calendars the account can write to." },
+        _ => Info { name: "", can_do: "", cannot_do: "", reach: "" },
+    }
+}
+
+/// The implications that are true of Google's scopes. `gmail.modify` reads, composes and
+/// sends. `drive.file` does not imply `drive.readonly`, and `calendar.events` does not imply
+/// `calendar.readonly`: a false entry here silently disables a gate.
+priv fn implied_by(capability: str) -> Vec<str> {
+    if capability == "mail:modify" { ["mail:read", "mail:compose"] } else { [] }
+}
+
+pub fn is_capability(value: str) -> bool { all().contains(value) }
+
+pub fn preset_names() -> Vec<str> { ["read-only", "inbox-assistant", "scheduler"] }
+
+pub fn is_preset(value: str) -> bool { preset_names().contains(value) }
+
+/// The capabilities a preset expands to. A preset name is never stored.
+pub fn preset(name: str) -> Vec<str> {
+    match name {
+        "read-only" => ["mail:read", "drive:read", "calendar:read"],
+        "inbox-assistant" => ["mail:modify"],
+        "scheduler" => ["calendar:read", "calendar:write"],
+        _ => [],
+    }
+}
+
+/// Capabilities whose gain through reauth needs `confirm: true`. Only `drive:read`: it reads
+/// every file in the Drive, including everything shared with the user.
+pub fn confirm_on_widen() -> Vec<str> { ["drive:read"] }
+
+/// Scope-tier names removed in 0.5.0, mapped to capabilities. `None` for an unknown tier.
+pub fn legacy_tier(tier: str) -> Option<Vec<str>> {
+    match tier {
+        "mail_readonly" | "readonly" => .Some(["mail:read"]),
+        "mail_compose" | "compose" => .Some(["mail:read", "mail:compose"]),
+        "mail_full" | "full" => .Some(["mail:modify"]),
+        "mail_settings" | "settings" => .Some(["mail:read", "mail:settings"]),
+        "drive_readonly" => .Some(["drive:read"]),
+        "drive_full" => .Some(["drive:appfiles"]),
+        "calendar_readonly" => .Some(["calendar:read"]),
+        "calendar_full" => .Some(["calendar:write"]),
+        "all" => .Some(["mail:modify", "mail:settings", "drive:read", "drive:appfiles", "calendar:read", "calendar:write"]),
+        _ => .None,
+    }
+}
+
+/// `items` with later duplicates dropped, keeping first-seen order.
+pub fn unique(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if !out.contains(item) { out.push(item.clone()) }
+    }
+    out
+}
+
+/// Google scopes to request for a set of capabilities. Always includes `userinfo.email`.
+pub fn scopes_for(capabilities: Vec<str>) -> Vec<str> {
+    let scopes: Vec<str> = [USERINFO_EMAIL_SCOPE]
+    for capability in capabilities {
+        for scope in scopes_of(capability) { scopes.push(scope.clone()) }
+    }
+    unique(scopes)
+}
+
+/// The capabilities an account holds, from the scopes Google granted it.
+pub fn capabilities_of(scopes: Vec<str>) -> Vec<str> {
+    let held: Vec<str> = []
+    for capability in all() {
+        let fits = true
+        for scope in scopes_of(capability) {
+            if !scopes.contains(scope) { fits = false }
+        }
+        if fits { held.push(capability.clone()) }
+    }
+    for capability in held.clone() {
+        for implied in implied_by(capability) { held.push(implied.clone()) }
+    }
+    let ordered: Vec<str> = []
+    for capability in all() {
+        if held.contains(capability) { ordered.push(capability.clone()) }
+    }
+    ordered
+}
+
+pub fn has(scopes: Vec<str>, capability: str) -> bool { capabilities_of(scopes).contains(capability) }
+
+/// Whether the account holds at least one of `capabilities`.
+pub fn has_any(scopes: Vec<str>, capabilities: Vec<str>) -> bool {
+    let held = capabilities_of(scopes)
+    for capability in capabilities {
+        if held.contains(capability) { return true }
+    }
+    false
+}
+
+pub fn missing(scopes: Vec<str>, required: Vec<str>) -> Vec<str> {
+    let held = capabilities_of(scopes)
+    let out: Vec<str> = []
+    for capability in required {
+        if !held.contains(capability) { out.push(capability.clone()) }
+    }
+    out
+}
+
+/// An operation gate. `accept` lists every capability Google authorizes the operation under.
+/// `remedy` is the narrowest of them, the only one a failure suggests. `escalation` is a
+/// broader member offered only when the narrow remedy may not be enough for this very call.
+@derive(Eq, Show)
+pub struct Gate {
+    pub accept: Vec<str>
+    pub remedy: str
+    pub escalation: Option<str> = .None
+}
+
+/// The gate for an operation one capability authorizes.
+pub fn gate(capability: str) -> Gate { Gate { accept: [capability.clone()], remedy: capability.clone() } }
+
+/// The gate for an operation any of `accept` authorizes, suggesting `remedy` on failure.
+pub fn gate_any(accept: Vec<str>, remedy: str) -> Gate { Gate { accept: accept.clone(), remedy: remedy.clone() } }
+
+/// A gate is well formed when its remedy is one of the capabilities it accepts.
+pub fn Gate.is_valid(g: Gate) -> bool { g.accept.contains(g.remedy) }
+
+/// Capabilities an account holds today that `requested` would not grant. Reauth replaces the
+/// scope set, so this is what a narrowing reauth would destroy.
+pub fn removed_by(current_scopes: Vec<str>, requested: Vec<str>) -> Vec<str> {
+    let would_hold = capabilities_of(scopes_for(requested))
+    let out: Vec<str> = []
+    for capability in capabilities_of(current_scopes) {
+        if !would_hold.contains(capability) { out.push(capability.clone()) }
+    }
+    out
+}
+
+/// Capabilities `requested` would grant that the account does not hold yet.
+pub fn added_by(current_scopes: Vec<str>, requested: Vec<str>) -> Vec<str> {
+    let held = capabilities_of(current_scopes)
+    let out: Vec<str> = []
+    for capability in capabilities_of(scopes_for(requested)) {
+        if !held.contains(capability) { out.push(capability.clone()) }
+    }
+    out
+}

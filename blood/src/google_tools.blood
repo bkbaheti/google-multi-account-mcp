@@ -1,0 +1,271 @@
+/// The account and server tools: version, account list, add, reauth, remove, labels, alias
+/// and description.
+namespace mcpg.google
+
+priv const ALL_CAPABILITIES_NOTE: str = "mail:read, mail:compose, mail:modify, mail:settings, drive:read, drive:appfiles, calendar:read, calendar:write"
+
+/// A failure outside a handler's own error handling reaches the client as its bare message.
+priv fn bare_error(f: mcpg.Failure) -> mcpg.Reply { mcpg.Reply { text: f.message.clone(), is_error: true } }
+
+priv fn version(state: mcpg.State) -> mcpg.Reply {
+    mcpg.ok(mcpg.j.obj([
+        ("name", mcpg.j.s("mcp-google")),
+        ("version", mcpg.j.s(mcpg.build.VERSION)),
+        ("commit", mcpg.j.s(mcpg.build.COMMIT)),
+        ("buildDate", mcpg.j.s(if mcpg.build.BUILD_DATE != "" { mcpg.build.BUILD_DATE } else { state.started_at.clone() })),
+    ]))
+}
+
+priv fn list_accounts() -> mcpg.Reply needs { std.sys.Env, std.sys.Fs } fails { mcpg.Failure } {
+    let out: Vec<std.json.Value> = []
+    for a in mcpg.accounts.list()? {
+        let o = std.json.object()
+        o.push("id", mcpg.j.s(a.id))
+        o.push("email", mcpg.j.s(a.email))
+        if a.alias is .Some(alias) { o.push("alias", mcpg.j.s(alias)) }
+        if a.description is .Some(description) { o.push("description", mcpg.j.s(description)) }
+        o.push("labels", mcpg.j.strs(a.labels))
+        o.push("capabilities", mcpg.accounts.capability_view(a.scopes))
+        o.push("scopes", mcpg.j.strs(a.scopes))
+        o.push("addedAt", mcpg.j.s(a.added_at))
+        if a.last_used_at is .Some(at) { o.push("lastUsedAt", mcpg.j.s(at)) }
+        out.push(o.finish())
+    }
+    mcpg.ok(mcpg.j.arr(out))
+}
+
+/// Rejects unknown capability names by name. A silently dropped typo would authorize fewer
+/// capabilities than the user asked for.
+priv fn check_capabilities(values: Vec<str>) fails { mcpg.ToolError } {
+    let invalid: Vec<str> = []
+    for value in values {
+        if !mcpg.caps.is_capability(value) { invalid.push(value.clone()) }
+    }
+    if invalid.len() > 0 {
+        let noun = if invalid.len() == 1 { "capability" } else { "capabilities" }
+        fail mcpg.errors.validation("Unknown $noun: ${std.text.join(invalid, ", ")}. Valid values are: ${std.text.join(mcpg.caps.all(), ", ")}.", .Some("capabilities"))
+    }
+}
+
+/// Expands preset names to capabilities, rejecting unknown names by name.
+priv fn expand_presets(values: Vec<str>) -> Vec<str> fails { mcpg.ToolError } {
+    let invalid: Vec<str> = []
+    for value in values {
+        if !mcpg.caps.is_preset(value) { invalid.push(value.clone()) }
+    }
+    if invalid.len() > 0 {
+        let noun = if invalid.len() == 1 { "preset" } else { "presets" }
+        fail mcpg.errors.validation("Unknown $noun: ${std.text.join(invalid, ", ")}. Valid presets are: ${std.text.join(mcpg.caps.preset_names(), ", ")}.", .Some("presets"))
+    }
+    let expanded: Vec<str> = []
+    for value in values {
+        for capability in mcpg.caps.preset(value) { expanded.push(capability.clone()) }
+    }
+    mcpg.caps.unique(expanded)
+}
+
+priv fn option(capability: str, description: str) -> std.json.Value {
+    mcpg.j.obj([("capability", mcpg.j.s(capability)), ("description", mcpg.j.s(description))])
+}
+
+priv fn preset_option(name: str, description: str) -> std.json.Value {
+    mcpg.j.obj([("preset", mcpg.j.s(name)), ("capabilities", mcpg.j.strs(mcpg.caps.preset(name))), ("description", mcpg.j.s(description))])
+}
+
+/// The choices offered when `google_add_account` is called with nothing selected. None is
+/// preselected.
+priv fn scope_selection() -> mcpg.Reply {
+    mcpg.ok(mcpg.j.obj([
+        ("needsScopeSelection", mcpg.j.b(true)),
+        ("message", mcpg.j.s("Which capabilities would you like for this account? Pick a preset for a common combination, or select individual capabilities.")),
+        ("presets", mcpg.j.arr([
+            preset_option("read-only", "Read mail, Drive, and calendar. No writes anywhere."),
+            preset_option("inbox-assistant", "Read, send, and organize mail: labels, archive, trash."),
+            preset_option("scheduler", "Read and manage calendar events."),
+        ])),
+        ("options", mcpg.j.arr([
+            option("mail:read", "Read and search emails"),
+            option("mail:compose", "Compose and send emails"),
+            option("mail:modify", "Manage labels, archive, trash (includes mail:read)"),
+            option("mail:settings", "Manage filters and vacation responder"),
+            option("drive:read", "Read all files in Google Drive"),
+            option("drive:appfiles", "Read and write files this app created in Google Drive"),
+            option("calendar:read", "Read Google Calendar events"),
+            option("calendar:write", "Create and modify Google Calendar events"),
+        ])),
+    ]))
+}
+
+/// Opens the URL in the user's browser, best effort. `MCP_GOOGLE_NO_BROWSER` turns it off for
+/// headless machines and tests.
+priv fn open_browser(url: str) needs { std.sys.Env, std.sys.Process } {
+    if (std.sys.Env.var("MCP_GOOGLE_NO_BROWSER") ?? "") != "" { return }
+    let program = if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" }
+    let command = std.sys.argv_command([program, url.clone()])
+    std.sys.timeout(mut command, 5_000_000_000)
+    let _: Option<std.sys.Output> = try std.sys.Process.run_status(command)
+}
+
+priv fn start_text(first_line: str, session: mcpg.oauth.Session, same_account_line: Option<str>) -> mcpg.Reply {
+    let lines: Vec<str> = [first_line.clone(), "If it didn't open, use this URL:", "", session.auth_url.clone(), "", "Session ID: ${session.id}", ""]
+    if same_account_line is .Some(line) { lines.push(line.clone()) }
+    lines.push("After authorizing, call google_check_pending_auth with the sessionId above.")
+    lines.push("This session expires in 5 minutes.")
+    mcpg.text(std.text.join(lines, "\n"))
+}
+
+priv fn add_account(mut state: mcpg.State, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Process } fails { mcpg.ToolError } {
+    if mcpg.errors.reject_unknown_args(args, ["capabilities", "presets"]) is .Some(e) { fail e }
+    let given = mcpg.j.texts(args, "capabilities")
+    let presets = mcpg.j.texts(args, "presets")
+    if given.len() == 0 && presets.len() == 0 { return scope_selection() }
+
+    let capabilities = expand_presets(presets)?
+    check_capabilities(given)?
+    for capability in given { capabilities.push(capability.clone()) }
+    let wanted = mcpg.caps.unique(capabilities)
+
+    let scopes = mcpg.caps.scopes_for(if wanted.len() > 0 { wanted } else { ["mail:read"] })
+    match try mcpg.oauth.start(mut state.flow, scopes, .None) {
+        .Ok(session) => {
+            open_browser(session.auth_url)
+            start_text("Authorization required. Opening your browser...", session, .None)
+        },
+        .Err(failure) => mcpg.errors.from_message(failure.message).reply(),
+    }
+}
+
+priv fn check_pending(mut state: mcpg.State, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net } fails { mcpg.Failure } {
+    mcpg.oauth.expire(mut state.flow)
+    let .Some(session) = mcpg.oauth.find(state.flow, mcpg.j.text(args, "sessionId")) else {
+        return mcpg.error_reply("SESSION_NOT_FOUND", "Authorization session not found or expired. Please start a new authorization with google_add_account.")
+    }
+    match session.status {
+        .Pending => mcpg.ok(mcpg.j.obj([
+            ("status", mcpg.j.s("pending")),
+            ("message", mcpg.j.s("Authorization still pending. The user needs to complete the OAuth flow in their browser.")),
+            ("instructions", mcpg.j.s("If the user has already authorized, wait a moment and check again.")),
+        ])),
+        .Failed => mcpg.error_reply("AUTH_FAILED", if session.error != "" { session.error } else { "Authorization failed" }),
+        .Completed => {
+            let .Some(outcome) = session.outcome else { return mcpg.error_reply("UNKNOWN_ERROR", "Unknown error checking authorization status") }
+            let account = mcpg.accounts.record_authorized(outcome.account_id, outcome.email, outcome.scopes)?
+            mcpg.ok(mcpg.j.obj([
+                ("status", mcpg.j.s("completed")),
+                ("message", mcpg.j.s("Successfully connected account ${account.email}")),
+                ("account", mcpg.j.obj([("id", mcpg.j.s(account.id)), ("email", mcpg.j.s(account.email)), ("scopes", mcpg.j.strs(account.scopes))])),
+            ]))
+        },
+    }
+}
+
+/// Reauth replaces the capability set. Dropping a capability the account holds, or gaining
+/// `drive:read`, needs `confirm: true`; one confirmation covers both.
+priv fn reauth_account(mut state: mcpg.State, args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Process } fails { mcpg.ToolError, mcpg.Failure } {
+    if mcpg.errors.reject_unknown_args(args, ["accountId", "capabilities", "confirm"]) is .Some(e) { fail e }
+    let account_ref = mcpg.j.text(args, "accountId")
+    let .Some(account) = mcpg.accounts.resolve(account_ref)? else { fail mcpg.errors.account_not_found(account_ref) }
+
+    let scopes = account.scopes.clone()
+    let requested = mcpg.j.texts(args, "capabilities")
+    if requested.len() > 0 {
+        check_capabilities(requested)?
+        let removed = mcpg.caps.removed_by(account.scopes, requested)
+        let widened: Vec<str> = []
+        for capability in mcpg.caps.added_by(account.scopes, requested) {
+            if mcpg.caps.confirm_on_widen().contains(capability) { widened.push(capability.clone()) }
+        }
+        if (removed.len() > 0 || widened.len() > 0) && mcpg.j.get_bool(args, "confirm") != .Some(true) {
+            let facts: Vec<str> = []
+            if removed.len() > 0 {
+                let noun = if removed.len() == 1 { "capability" } else { "capabilities" }
+                facts.push("This would remove $noun the account currently holds: ${std.text.join(removed, ", ")}.")
+            }
+            for capability in widened { facts.push("This would grant $capability: ${mcpg.caps.info(capability).can_do}") }
+            facts.push("Set confirm: true to proceed anyway.")
+            fail mcpg.errors.confirmation_required("re-authorize ${account.email} with capabilities=${mcpg.j.compact(mcpg.j.strs(requested))}", .Some(std.text.join(facts, " ")))
+        }
+        scopes = mcpg.caps.scopes_for(requested)
+    }
+
+    match try mcpg.oauth.start(mut state.flow, scopes, .Some(account.clone())) {
+        .Ok(session) => {
+            open_browser(session.auth_url)
+            start_text("Re-authorization required for ${account.email}. Opening your browser...", session, .Some("Sign in with the SAME Google account; the reauth will fail otherwise."))
+        },
+        .Err(failure) => mcpg.errors.from_message(failure.message).reply(),
+    }
+}
+
+priv fn remove_account(args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs, mcpg.Tokens, http.Client } fails { mcpg.ToolError, mcpg.Failure } {
+    let account_ref = mcpg.j.text(args, "accountId")
+    let .Some(account) = mcpg.accounts.resolve(account_ref)? else { fail mcpg.errors.account_not_found(account_ref) }
+    if !mcpg.auth.remove_account(account.id)? { fail mcpg.errors.account_not_found(account_ref) }
+    mcpg.ok(mcpg.j.obj([("success", mcpg.j.b(true)), ("message", mcpg.j.s("Account removed"))]))
+}
+
+priv fn set_labels(args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs } fails { mcpg.ToolError, mcpg.Failure } {
+    let account_ref = mcpg.j.text(args, "accountId")
+    let .Some(account) = mcpg.accounts.resolve(account_ref)? else { fail mcpg.errors.account_not_found(account_ref) }
+    let labels = mcpg.j.texts(args, "labels")
+    if !mcpg.accounts.set_labels(account.id, labels)? { fail mcpg.errors.account_not_found(account_ref) }
+    mcpg.ok(mcpg.j.obj([("success", mcpg.j.b(true)), ("message", mcpg.j.s("Labels updated")), ("labels", mcpg.j.strs(labels))]))
+}
+
+priv fn set_alias(args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs } fails { mcpg.ToolError, mcpg.Failure } {
+    let account_ref = mcpg.j.text(args, "accountId")
+    let .Some(account) = mcpg.accounts.resolve(account_ref)? else { fail mcpg.errors.account_not_found(account_ref) }
+    let given = mcpg.j.text(args, "alias")
+    let trimmed = given.trim()
+    let alias: Option<str> = if trimmed == "" { .None } else { .Some(trimmed.clone()) }
+    match mcpg.accounts.set_alias(account.id, alias)? {
+        .TakenBy(existing) => fail mcpg.errors.alias_duplicate(given, existing),
+        .NotFound => fail mcpg.errors.account_not_found(account_ref),
+        .Saved => {},
+    }
+    let message = if trimmed == "" { "Alias removed from account ${account.email}" } else { "Alias \"$trimmed\" set for account ${account.email}" }
+    mcpg.ok(mcpg.j.obj([
+        ("success", mcpg.j.b(true)),
+        ("message", mcpg.j.s(message)),
+        ("accountId", mcpg.j.s(account.id)),
+        ("alias", if trimmed == "" { mcpg.j.null() } else { mcpg.j.s(trimmed) }),
+    ]))
+}
+
+priv fn set_description(args: std.json.Value) -> mcpg.Reply needs { std.sys.Env, std.sys.Fs } fails { mcpg.ToolError, mcpg.Failure } {
+    let account_ref = mcpg.j.text(args, "accountId")
+    let .Some(account) = mcpg.accounts.resolve(account_ref)? else { fail mcpg.errors.account_not_found(account_ref) }
+    let trimmed = (mcpg.j.text(args, "description")).trim()
+    let description: Option<str> = if trimmed == "" { .None } else { .Some(trimmed.clone()) }
+    if !mcpg.accounts.set_description(account.id, description)? { fail mcpg.errors.account_not_found(account_ref) }
+    let message = if trimmed == "" { "Description removed from account ${account.email}" } else { "Description set for account ${account.email}" }
+    mcpg.ok(mcpg.j.obj([
+        ("success", mcpg.j.b(true)),
+        ("message", mcpg.j.s(message)),
+        ("accountId", mcpg.j.s(account.id)),
+        ("description", if trimmed == "" { mcpg.j.null() } else { mcpg.j.s(trimmed) }),
+    ]))
+}
+
+priv fn run(mut state: mcpg.State, name: str, args: std.json.Value) -> Option<mcpg.Reply> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Process, mcpg.Tokens, http.Client } fails { mcpg.ToolError, mcpg.Failure } {
+    match name {
+        "google_version" => .Some(version(state)),
+        "google_list_accounts" => .Some(list_accounts()?),
+        "google_add_account" => .Some(add_account(mut state, args)?),
+        "google_check_pending_auth" => .Some(check_pending(mut state, args)?),
+        "google_reauth_account" => .Some(reauth_account(mut state, args)?),
+        "google_remove_account" => .Some(remove_account(args)?),
+        "google_set_account_labels" => .Some(set_labels(args)?),
+        "google_set_account_alias" => .Some(set_alias(args)?),
+        "google_set_account_description" => .Some(set_description(args)?),
+        _ => .None,
+    }
+}
+
+/// Runs one account or server tool. `None` when `name` is not one of them.
+pub fn call(mut state: mcpg.State, name: str, args: std.json.Value) -> Option<mcpg.Reply> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, std.sys.Process, mcpg.Tokens, http.Client } {
+    try { run(mut state, name, args)? } catch {
+        mcpg.ToolError { code, message, details } => .Some(mcpg.ToolError { code, message, details }.reply()),
+        mcpg.Failure { message, status } => .Some(bare_error(mcpg.Failure { message, status })),
+    }
+}
